@@ -55,13 +55,13 @@ The request-time plan type MUST take precedence over the current account type. M
 
 ### Requirement: Time-series comparison chart
 
-The dashboard MUST plot average generated tokens per second over time, with a model/reasoning selector and one line per account type. Its description MUST state that reasoning tokens and thinking time are included and each point represents a time-bucket average. It MUST follow the overview time range and refresh behavior and use the shared dashboard graph palette. The pro label MUST be Pro 200 and prolite MUST be Business Premium. Individual account identities MUST NOT be exposed.
+The dashboard MUST chart average generated tokens per second over time, with a model and reasoning selector and one line per account type. Its description MUST state that reasoning tokens and thinking time are included and each point represents a time-bucket average. It MUST use the overview time range, refresh behavior, and graph palette. The `pro`, `prolite`, and `promax` labels MUST be `Pro 200`, `Business Premium`, and `Pro 500`, respectively. The chart MUST NOT expose account identities.
 
 #### Scenario: Account types are compared for one model and effort
 
-- **GIVEN** Pro 200 and Business Premium requests exist for medium and ultra effort
+- **GIVEN** Pro 200, Business Premium, and Pro 500 requests exist for medium and ultra effort
 - **WHEN** medium is selected
-- **THEN** the chart shows the medium time series for both account types
+- **THEN** the chart shows the medium time series for each account type
 
 ### Requirement: Missing samples and loading states
 

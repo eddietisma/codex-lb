@@ -207,6 +207,18 @@ describe("AccountListItem", () => {
     expect(screen.queryByText("Preserve")).not.toBeInTheDocument();
   });
 
+  it("displays Pro 500 for a promax account", () => {
+    render(
+      <AccountListItem
+        account={createAccountSummary({ planType: "promax" })}
+        selected={false}
+        onSelect={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/^Pro 500 \|/)).toBeInTheDocument();
+  });
+
   it("keeps workspace context visible when a display alias uses the email subtitle", () => {
     const account = createAccountSummary({
       displayName: "Work seat",

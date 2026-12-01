@@ -130,6 +130,7 @@ export function formatSlug(value: string): string {
 export function formatPlanType(value: string): string {
   if (value === "pro") return "Pro 200";
   if (value === "prolite") return "Business Premium";
+  if (value === "promax") return "Pro 500";
   return formatSlug(value);
 }
 

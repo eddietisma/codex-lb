@@ -52,6 +52,15 @@ describe("ThroughputChart", () => {
     expect(screen.getByRole("combobox", { name: "Throughput model and reasoning" })).toHaveTextContent("medium");
   });
 
+  it("uses Pro 500 in the legend for promax requests", () => {
+    const bucket = "2026-10-06T10:00:00Z";
+    render(<ThroughputChart buckets={[bucket]} data={[
+      { bucketStart: bucket, model: "gpt-6.1-sol", reasoningEffort: "medium", planType: "promax", averageTokensPerSecond: 100, sampleCount: 1 },
+    ]} />);
+
+    expect(screen.getByText("Pro 500")).toBeInTheDocument();
+  });
+
   it("shows an empty state when completed requests have no usable timing", () => {
     render(<ThroughputChart data={[]} buckets={[]} />);
     expect(screen.getByText("No throughput samples yet")).toBeInTheDocument();
