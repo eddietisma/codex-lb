@@ -47,14 +47,27 @@ let out={dataUpdatedAt:1,selectedModel:m,isUsageBannerEnabled:true,rateLimit:10,
 },
 `);
 
+const threadKeyUsageFixture = currentUsageFixture
+  .replace('n.d(t,{ComposerContent:()=>ComposerContent});\nfunction routeThread', 'n.d(t,{ComposerContent:()=>ComposerContent,runFallback:()=>runFallback});\nfunction routeThread')
+  .replace(/function routeThread.*\nfunction ComposerContent.*\n.*return blocked\}/, `var root=n("OWtl");
+function ComposerContent(props){let {collaborationMode:mode,threadKey:key,usageBannerOptions:options,...rest}=props,model=mode?.settings.model??null,{sendBlocked:blocked}=function(opts){let threshold=1,{hostId:h,selectedModel:m}=opts,host=void 0===h?"local":h,scope=(0,hooks.gh)(root.u),account=0;
+let out={dataUpdatedAt:1,selectedModel:m,isUsageBannerEnabled:true,rateLimit:10,rateLimitWarningThreshold:threshold,sendBlocked:true},end=0;return end,out}({hostId:rest.hostId,selectedModel:model}),unused=0;return blocked}
+function runFallback(scope,thread){return function(e,{conversationId:t,hostId:h,selectedModel:m,modelList:l,settings:s}){if("local"!==h)return;return {fallbackModel:m}}(scope,{conversationId:thread,hostId:"local",selectedModel:"test"})}`)
+  .replace('n.d(t,{state:()=>state});', `n.d(t,{state:()=>state});
+var hooks=n("Q840"), route=n("Sd8U");
+function routeThread(){let active,cache=[],scope=(0,hooks.gh)(route.PR);cache[0]!==scope?(active=(0,route.resolve)(scope),cache[0]=scope):active=cache[1];return active}`);
+
 function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost = 'local', thread = 'existing' }, fixture = usageFixture) {
   const { output } = transformWebpackUsage(new Map([['usage.js', fixture]]));
   const modules = vm.runInNewContext(output.get('usage.js').replace('export const ', 'const ') + '\n;__webpack_modules__');
   const hooks = { _U: (read, input) => read(input), gh: () => ({ value: { kind: 'local' } }) };
+  const route = { resolve: () => thread };
   const imports = {
     qmMi: hooks,
     Q840: hooks,
-    route: { resolve: () => thread },
+    route,
+    Sd8U: route,
+    OWtl: { u: 'root' },
     target: { targetAtom: () => ({ cwd: '/repo', hostId: targetHost }) },
     config: { configAtom: () => ({ data: { model_provider: configuredProvider } }) },
     provider: { threadProvider: typeof provider === 'function' ? provider : () => provider },
@@ -103,6 +116,20 @@ test('the 26.1120 composer uses its own thread rather than the active route for 
   assert.equal(ui.ComposerContent(input, 'openai'), true);
   assert.equal(ui.ComposerContent(input, 'external'), false);
   assert.equal(ui.state().sendBlocked, false);
+});
+
+test('thread-key composer and detached fallback use their own conversation, while standalone banners follow the route', () => {
+  const ui = usageEntrypoints({
+    thread: 'external',
+    provider: thread => thread === 'external' ? 'codex-lb' : 'openai',
+  }, threadKeyUsageFixture);
+  const props = { hostId: 'local', collaborationMode: { settings: { model: 'test' } } };
+  assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'openai' } }), true);
+  assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'external' } }), false);
+  assert.equal(ui.state().sendBlocked, false);
+  const scope = { get: (read, input) => read(input) };
+  assert.equal(ui.runFallback(scope, 'openai').fallbackModel, 'test');
+  assert.equal(ui.runFallback(scope, 'external'), undefined);
 });
 
 test('the first-party exception on the new layout stays limited to dictation and navigation', () => {

@@ -624,13 +624,27 @@ function transformWebpackUsage(sources) {
   const atomModule = importedModule(composer[0], quotaHead[6], 'atom hooks module');
   if (!webpackAtomModules.includes(atomModule)) throw new Error('Unsupported webpack atom hooks module: ' + atomModule);
   const hostQuotaReason = atomModule !== 'zTeN';
-  const scopeAlias = quotaHead[7], scopeModule = importedModule(composer[0], scopeAlias, 'scope module');
+  const banners = hostQuotaReason
+    ? select(entry => /\{canShowUsageBanners:[^,]+,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:/.test(entry.source) && entry.source.includes('.hardBlocked'), 'standalone usage state')
+    : select(entry => /\{canShowUsageBanners:[^}]{0,500}lowerPriorityContent:[^}]{0,300}\}=/.test(entry.source), 'usage banner');
+  const quotaScopeModule = importedModule(composer[0], quotaHead[7], 'scope module');
+  const threadKeyProp = quotaScopeModule === 'OWtl';
+  let scopeAlias = quotaHead[7], scopeModule = quotaScopeModule, scopeAtom = quotaHead[8];
   let scopeResolver;
-  if (quotaHead[9] === ',') {
-    const resolvePattern = new RegExp(`(${ID})=\\(0,${escape(quotaHead[6])}\\.gh\\)\\(${escape(scopeAlias)}\\.${escape(quotaHead[8])}\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=\\(0,${escape(scopeAlias)}\\.(${ID})\\)\\(\\1\\)`, 'g');
-    const resolvers = new Set([...composer[0].source.matchAll(resolvePattern)].map(match => match[2]));
+  if (threadKeyProp || quotaHead[9] === ',') {
+    const routeEntry = threadKeyProp ? banners[0] : composer[0];
+    let hooks = quotaHead[6];
+    if (threadKeyProp) {
+      const importFrom = id => one(routeEntry.source, new RegExp(`(?:[ ,])(${ID})=${escape(routeEntry.args[2])}\\("${id}"\\)`, 'g'), 'banner import ' + id)[1];
+      hooks = importFrom(atomModule);
+      scopeModule = 'Sd8U';
+      scopeAlias = importFrom(scopeModule);
+    }
+    const resolvePattern = new RegExp(`(${ID})=\\(0,${escape(hooks)}\\.gh\\)\\(${escape(scopeAlias)}\\.(${ID})\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=\\(0,${escape(scopeAlias)}\\.(${ID})\\)\\(\\1\\)`, 'g');
+    const resolvers = new Map([...routeEntry.source.matchAll(resolvePattern)]
+      .filter(match => threadKeyProp || match[2] === scopeAtom).map(match => [match[2] + '.' + match[3], match.slice(2)]));
     assert.equal(resolvers.size, 1, 'Unsupported webpack route thread resolver');
-    [scopeResolver] = resolvers;
+    [[scopeAtom, scopeResolver]] = resolvers.values();
   } else {
     scopeResolver = one(composer[0].source.slice(quotaHead.index, quotaHead.index + 700), new RegExp(`\\(0,${escape(scopeAlias)}\\.(${ID})\\)\\(${escape(quotaHead[5])}\\)`, 'g'), 'thread resolver')[1];
   }
@@ -638,7 +652,7 @@ function transformWebpackUsage(sources) {
     const req = entry.args[2];
     if (!req) throw new Error('Missing webpack require');
     const ref = ([id, key]) => `${req}(${JSON.stringify(id)})[${JSON.stringify(key)}]`;
-    return `function codexLbExternalThread(thread,host){let read=${req}(${JSON.stringify(atomModule)})._U,target=read(${ref(refs.target)},thread),config=read(${ref(refs.config)},{cwd:target.cwd,hostId:thread==null?target.hostId:host}),provider=read(${ref(refs.provider)},thread);return (thread==null||target.hostId===host)&&(provider??config.data?.model_provider)==="codex-lb"}function codexLbCurrentThread(){return ${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeResolver)}](${req}(${JSON.stringify(atomModule)}).gh(${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(quotaHead[8])}]))}`;
+    return `function codexLbExternalThread(thread,host,read=${req}(${JSON.stringify(atomModule)})._U){let target=read(${ref(refs.target)},thread),config=read(${ref(refs.config)},{cwd:target.cwd,hostId:thread==null?target.hostId:host}),provider=read(${ref(refs.provider)},thread);return (thread==null||target.hostId===host)&&(provider??config.data?.model_provider)==="codex-lb"}function codexLbCurrentThread(){return ${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeResolver)}](${req}(${JSON.stringify(atomModule)}).gh(${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeAtom)}]))}`;
   };
   const patch = (entry, edits, injectHelpers = true) => {
     let code = entry.source;
@@ -656,10 +670,18 @@ function transformWebpackUsage(sources) {
   };
   for (const entry of composer) {
     const head = usageHead(entry, 'composer usage hook');
-    const end = one(entry.source.slice(head.index), new RegExp(`rateLimitWarningThreshold:(${ID}),sendBlocked:(${ID})\\},.{0,350}?,(${ID})\\}\\((${ID})\\),`, 'g'), 'usage hook output');
+    const input = threadKeyProp ? `\\{hostId:${ID}\\.hostId,selectedModel:${ID}\\}` : ID;
+    const end = one(entry.source.slice(head.index), new RegExp(`rateLimitWarningThreshold:(${ID}),sendBlocked:(${ID})\\},.{0,350}?,(${ID})\\}\\((${input})\\),`, 'g'), 'usage hook output');
     const hook = entry.source.slice(head.index, head.index + end.index + end[0].length);
     let before, after;
-    if (head[9] === ',') {
+    const edits = [];
+    if (threadKeyProp) {
+      const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
+      before = head[0];
+      after = before + `codexLbExternal=codexLbExternalThread(${thread}?.threadId??null,${head[4]}),`;
+      const fallback = one(entry.source, new RegExp(`function\\((${ID}),\\{conversationId:(${ID}),hostId:(${ID}),selectedModel:${ID},modelList:${ID},settings:${ID}\\}\\)\\{if\\("local"!==\\3\\)return;(?=.{0,650}?\\{fallbackModel:)`, 'g'), 'quota model fallback');
+      edits.push({ name: 'composer quota model fallback', before: fallback[0], after: fallback[0].replace(')return;', `||codexLbExternalThread(${fallback[2]},${fallback[3]},(atom,key)=>${fallback[1]}.get(atom,key)))return;`) });
+    } else if (head[9] === ',') {
       // The quota hook no longer reads the route thread. Use the thread of the composer that invoked it.
       const afterHook = entry.source.slice(head.index + hook.length);
       const thread = one(afterHook.slice(0, 250), new RegExp(`^${ID}=\\(0,(${ID})\\._U\\)\\((${ID})\\.JN,(${ID})\\),${ID}=\\(0,\\1\\._U\\)\\(\\2\\.SG,\\3\\)`, 'g'), 'composer thread')[3];
@@ -678,16 +700,15 @@ function transformWebpackUsage(sources) {
     patch(entry, [
       { name: 'composer usage provider', before, after },
       { name: 'composer usage output', before: tail, after: `,codexLbExternal?{...${end[3]},rateLimit:null,rateLimitWarningThreshold:null,isUsageBannerEnabled:!1,sendBlocked:!1}:${end[3]}}(${end[4]}),` },
+      ...edits,
     ]);
   }
   if (hostQuotaReason) {
-    const banners = select(entry => /\{canShowUsageBanners:[^,]+,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:/.test(entry.source) && entry.source.includes('.hardBlocked'), 'standalone usage state');
     for (const entry of banners) {
       const state = one(entry.source, new RegExp(`let (${ID})=(${ID})\\.hardBlocked\\|\\|(${ID});return (?=[^;]{0,350}\\{canShowUsageBanners:(${ID}),imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:(${ID}),sendBlocked:\\1\\})`, 'g'), 'standalone usage state');
       patch(entry, [{ name: 'usage banner', before: state[0], after: state[0].replace('return ', `if(codexLbExternalThread(codexLbCurrentThread(),"local")){${state[1]}=!1;${state[4]}=!1;${state[5]}=null}return `) }]);
     }
   } else {
-    const banners = select(entry => /\{canShowUsageBanners:[^}]{0,500}lowerPriorityContent:[^}]{0,300}\}=/.test(entry.source), 'usage banner');
     for (const entry of banners) {
       const guard = one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\._U\\)\\(${ID}\\.${ID},(${ID})\\);if\\(!(${ID})\\)return (${ID});`, 'g'), 'banner guard');
       patch(entry, [{ name: 'usage banner', before: guard[0], after: guard[0].slice(0, guard[0].indexOf(';') + 1) + `let codexLbExternal=codexLbExternalThread(codexLbCurrentThread(),${guard[3]});if(!${guard[4]}||codexLbExternal)return ${guard[5]};` }]);
@@ -893,8 +914,12 @@ function openArchive(file) {
   };
   return { fd, header, entries, start, raw, read };
 }
+function uiArchiveName(appDir) {
+  return fs.existsSync(path.join(appDir, 'resources', 'webview.asar')) ? 'webview.asar' : 'app.asar';
+}
 function analyze(appDir) {
-  const archivePath = path.join(appDir, 'resources', 'app.asar');
+  const archiveName = uiArchiveName(appDir);
+  const archivePath = path.join(appDir, 'resources', archiveName);
   const executable = path.join(appDir, 'ChatGPT.exe');
   const archive = openArchive(archivePath);
   try {
@@ -946,7 +971,7 @@ function analyze(appDir) {
     const originalHeaderHash = digest(archive.raw), binary = fs.readFileSync(executable);
     const at = binary.indexOf(Buffer.from(originalHeaderHash));
     assert(at >= 0 && binary.indexOf(Buffer.from(originalHeaderHash), at + 64) < 0, 'Cannot uniquely resolve embedded ASAR integrity hash');
-    return { archive, archivePath, executable, binary, hashOffset: at, originalHeaderHash, modifications, changes };
+    return { archive, archiveName, archivePath, executable, binary, hashOffset: at, originalHeaderHash, modifications, changes };
   } catch (error) {
     fs.closeSync(archive.fd);
     throw error;
@@ -1016,7 +1041,7 @@ function build(appDir, outputDir) {
     headerPickle.writeUInt32LE(rawHeader.length, 4);
     rawHeader.copy(headerPickle, 8);
     sizePickle.writeUInt32LE(4, 0); sizePickle.writeUInt32LE(headerPickle.length, 4);
-    const archiveOutput = path.join(outputDir, 'resources', 'app.asar'), temporary = archiveOutput + '.partial';
+    const archiveOutput = path.join(outputDir, 'resources', plan.archiveName), temporary = archiveOutput + '.partial';
     const out = fs.openSync(temporary, 'w'), chunk = Buffer.alloc(4194304);
     try {
       fs.writeSync(out, sizePickle); fs.writeSync(out, headerPickle);
@@ -1039,7 +1064,7 @@ function build(appDir, outputDir) {
     fs.renameSync(temporary, archiveOutput);
     fs.renameSync(executableOutput + '.partial', executableOutput);
     const manifest = {
-      patchFormat: 2, provider: 'codex-lb', builtAt: new Date().toISOString(), sourceApp: appDir,
+      patchFormat: 3, provider: 'codex-lb', builtAt: new Date().toISOString(), sourceApp: appDir, archiveName: plan.archiveName,
       assets: [...plan.modifications].map(([asset, { bytes, sourceSha256 }]) => ({ asset, sourceSha256, patchedSha256: digest(bytes) })),
       changes: plan.changes.map(change => change.name),
       sourceHeaderSha256: plan.originalHeaderHash, patchedHeaderSha256: newHeaderHash,
@@ -1054,22 +1079,27 @@ function build(appDir, outputDir) {
 }
 function cached(appDir, outputDir) {
   const manifest = JSON.parse(fs.readFileSync(path.join(outputDir, 'patch-manifest.json'), 'utf8'));
-  assert.equal(manifest.patchFormat, 2, 'Cached patch format changed; rebuild required');
-  const source = openArchive(path.join(appDir, 'resources', 'app.asar'));
-  const output = openArchive(path.join(outputDir, 'resources', 'app.asar'));
+  assert.equal(manifest.patchFormat, 3, 'Cached patch format changed; rebuild required');
+  const archiveName = uiArchiveName(appDir);
+  assert.equal(manifest.archiveName, archiveName, 'Cached UI archive changed; rebuild required');
+  const sourcePath = path.join(appDir, 'resources', archiveName), outputPath = path.join(outputDir, 'resources', archiveName);
+  const source = openArchive(sourcePath);
   try {
-    assert.equal(digest(source.raw), manifest.sourceHeaderSha256);
-    assert.equal(digest(output.raw), manifest.patchedHeaderSha256);
-    assert.equal(digest(fs.readFileSync(path.join(appDir, 'ChatGPT.exe'))), manifest.sourceExecutableSha256);
-    assert.equal(digest(fs.readFileSync(path.join(outputDir, 'ChatGPT.exe'))), manifest.patchedExecutableSha256);
-    for (const { asset, sourceSha256, patchedSha256 } of manifest.assets) {
-      assert.equal(digest(source.read(asset)), sourceSha256);
-      assert.equal(digest(output.read(asset)), patchedSha256);
-    }
-    assert.equal(hashFile(path.join(outputDir, 'resources', 'app.asar')), manifest.patchedArchiveSha256);
-    assert.equal(fs.statSync(path.join(appDir, 'resources', 'app.asar')).size, manifest.sourceArchiveSize);
-    return true;
-  } finally { fs.closeSync(source.fd); fs.closeSync(output.fd); }
+    const output = openArchive(outputPath);
+    try {
+      assert.equal(digest(source.raw), manifest.sourceHeaderSha256);
+      assert.equal(digest(output.raw), manifest.patchedHeaderSha256);
+      assert.equal(digest(fs.readFileSync(path.join(appDir, 'ChatGPT.exe'))), manifest.sourceExecutableSha256);
+      assert.equal(digest(fs.readFileSync(path.join(outputDir, 'ChatGPT.exe'))), manifest.patchedExecutableSha256);
+      for (const { asset, sourceSha256, patchedSha256 } of manifest.assets) {
+        assert.equal(digest(source.read(asset)), sourceSha256);
+        assert.equal(digest(output.read(asset)), patchedSha256);
+      }
+      assert.equal(hashFile(outputPath), manifest.patchedArchiveSha256);
+      assert.equal(fs.statSync(sourcePath).size, manifest.sourceArchiveSize);
+      return true;
+    } finally { fs.closeSync(output.fd); }
+  } finally { fs.closeSync(source.fd); }
 }
 if (true) {
   try {
