@@ -673,12 +673,15 @@ function transformWebpackUsage(sources) {
     const input = threadKeyProp ? `\\{hostId:${ID}\\.hostId,selectedModel:${ID}\\}` : ID;
     const end = one(entry.source.slice(head.index), new RegExp(`rateLimitWarningThreshold:(${ID}),sendBlocked:(${ID})\\},.{0,350}?,(${ID})\\}\\((${input})\\),`, 'g'), 'usage hook output');
     const hook = entry.source.slice(head.index, head.index + end.index + end[0].length);
-    let before, after;
+    let before, after, invocation = end[4];
     const edits = [];
     if (threadKeyProp) {
       const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
       before = head[0];
-      after = before + `codexLbExternal=codexLbExternalThread(${thread}?.threadId??null,${head[4]}),`;
+      // Capture the key at the call site; minification can reuse its name inside the hook.
+      invocation = end[4].slice(0, -1) + `,codexLbThreadKey:${thread}}`;
+      after = before.replace(`}=${head[1]},`, `,codexLbThreadKey}=${head[1]},`)
+        + `codexLbExternal=codexLbExternalThread(codexLbThreadKey?.threadId??null,${head[4]}),`;
       const fallback = one(entry.source, new RegExp(`function\\((${ID}),\\{conversationId:(${ID}),hostId:(${ID}),selectedModel:${ID},modelList:${ID},settings:${ID}\\}\\)\\{if\\("local"!==\\3\\)return;(?=.{0,650}?\\{fallbackModel:)`, 'g'), 'quota model fallback');
       edits.push({ name: 'composer quota model fallback', before: fallback[0], after: fallback[0].replace(')return;', `||codexLbExternalThread(${fallback[2]},${fallback[3]},(atom,key)=>${fallback[1]}.get(atom,key)))return;`) });
     } else if (head[9] === ',') {
@@ -699,7 +702,7 @@ function transformWebpackUsage(sources) {
     const tail = `,${end[3]}}(${end[4]}),`;
     patch(entry, [
       { name: 'composer usage provider', before, after },
-      { name: 'composer usage output', before: tail, after: `,codexLbExternal?{...${end[3]},rateLimit:null,rateLimitWarningThreshold:null,isUsageBannerEnabled:!1,sendBlocked:!1}:${end[3]}}(${end[4]}),` },
+      { name: 'composer usage output', before: tail, after: `,codexLbExternal?{...${end[3]},rateLimit:null,rateLimitWarningThreshold:null,isUsageBannerEnabled:!1,sendBlocked:!1}:${end[3]}}(${invocation}),` },
       ...edits,
     ]);
   }

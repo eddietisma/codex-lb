@@ -50,7 +50,7 @@ let out={dataUpdatedAt:1,selectedModel:m,isUsageBannerEnabled:true,rateLimit:10,
 const threadKeyUsageFixture = currentUsageFixture
   .replace('n.d(t,{ComposerContent:()=>ComposerContent});\nfunction routeThread', 'n.d(t,{ComposerContent:()=>ComposerContent,runFallback:()=>runFallback});\nfunction routeThread')
   .replace(/function routeThread.*\nfunction ComposerContent.*\n.*return blocked\}/, `var root=n("OWtl");
-function ComposerContent(props){let {collaborationMode:mode,threadKey:key,usageBannerOptions:options,...rest}=props,model=mode?.settings.model??null,{sendBlocked:blocked}=function(opts){let threshold=1,{hostId:h,selectedModel:m}=opts,host=void 0===h?"local":h,scope=(0,hooks.gh)(root.u),account=0;
+function ComposerContent(props){let {collaborationMode:mode,threadKey:key,usageBannerOptions:options,...rest}=props,model=mode?.settings.model??null,{sendBlocked:blocked}=function(opts){let threshold=1,{hostId:h,selectedModel:m}=opts,host=void 0===h?"local":h,scope=(0,hooks.gh)(root.u),key=0;
 let out={dataUpdatedAt:1,selectedModel:m,isUsageBannerEnabled:true,rateLimit:10,rateLimitWarningThreshold:threshold,sendBlocked:true},end=0;return end,out}({hostId:rest.hostId,selectedModel:model}),unused=0;return blocked}
 function runFallback(scope,thread){return function(e,{conversationId:t,hostId:h,selectedModel:m,modelList:l,settings:s}){if("local"!==h)return;return {fallbackModel:m}}(scope,{conversationId:thread,hostId:"local",selectedModel:"test"})}`)
   .replace('n.d(t,{state:()=>state});', `n.d(t,{state:()=>state});
