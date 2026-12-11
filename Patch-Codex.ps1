@@ -590,7 +590,7 @@ function webpackModules(sources) {
   return result;
 }
 
-const webpackAtomModules = ['zTeN', 'qmMi', 'Q840'];
+const webpackAtomModules = ['zTeN', 'qmMi', 'Q840', 'fo2r'];
 
 function transformWebpackUsage(sources) {
   const ID = '[A-Za-z_$][\\w$]*', entries = webpackModules(sources), output = new Map(), changes = [];
@@ -609,7 +609,7 @@ function transformWebpackUsage(sources) {
   const target = select(entry => entry.source.includes('return{activeWorkspaceRoot:') && entry.source.includes('conversationHostId:'), 'execution target')[0];
   const config = select(entry => entry.source.includes('"user-saved-config"') && entry.source.includes('failClosed') === false && /\(\{cwd:\w+=null,hostId:/.test(entry.source), 'effective config')[0];
   const provider = select(entry => entry.source.includes('.modelProvider||null'), 'thread provider')[0];
-  const targetSymbol = one(target.source, new RegExp(`let (${ID})=\\(0,${ID}\\.i1\\)\\(.{0,750}?return\\{activeWorkspaceRoot:`, 'g'), 'target atom')[1];
+  const targetSymbol = one(target.source, new RegExp(`let (${ID})=\\(0,${ID}\\.(?:i1|Q8)\\)\\(.{0,750}?return\\{activeWorkspaceRoot:`, 'g'), 'target atom')[1];
   const configSymbol = one(config.source, new RegExp(`(?:let |,)(${ID})=\\(0,${ID}\\.vU\\)\\(${ID}\\.${ID},\\(\\{cwd:`, 'g'), 'config atom')[1];
   const providerSymbol = one(provider.source, new RegExp(`(${ID})=${ID}\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.modelProvider\\|\\|null\\)`, 'g'), 'provider atom')[1];
   const refs = {
@@ -676,7 +676,7 @@ function transformWebpackUsage(sources) {
     let before, after, invocation = end[4];
     const edits = [];
     if (threadKeyProp) {
-      const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
+      const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},(?:${ID}=\\(0,${ID}\\.gh\\)\\(${ID}\\.PR\\),${ID}=\\(0,${ID}\\.L7\\)\\(\\(0,${ID}\\.WT\\)\\(${ID},\\1\\)\\),)?${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
       before = head[0];
       // Capture the key at the call site; minification can reuse its name inside the hook.
       invocation = end[4].slice(0, -1) + `,codexLbThreadKey:${thread}}`;
@@ -720,11 +720,18 @@ function transformWebpackUsage(sources) {
   const adapters = select(entry => entry.source.includes('CodexComposerAdapter:') && entry.source.includes('submitDisabled:'), 'composer adapter');
   for (const entry of adapters) {
     const quotaAlias = one(entry.source, new RegExp(`(${ID})=${escape(entry.args[2])}\\("a6kU"\\)`, 'g'), 'adapter workspace quota import')[1];
-    const quota = hostQuotaReason
+    const scopedReads = atomModule === 'fo2r';
+    const quota = scopedReads
+      ? one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\.L7\\)\\(\\(0,(${ID})\\.WT\\)\\(${escape(quotaAlias)}\\.o,(${ID})\\)\\)`, 'g'), 'adapter scoped quota reason')
+      : hostQuotaReason
       ? one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\._U\\)\\(${escape(quotaAlias)}\\.o,(${ID})\\)`, 'g'), 'adapter quota reason')
       : one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\.Ul\\)\\("local"===(${ID})&&${escape(quotaAlias)}\\.U\\)`, 'g'), 'adapter quota');
-    const thread = one(entry.source, new RegExp(`(?:let |,)${escape(quota[3])}=\\(0,${escape(quota[2])}\\._U\\)\\(${ID}\\.qX,(${ID})\\)`, 'g'), 'adapter thread')[1];
-    const check = `codexLbExternal=codexLbExternalThread(${thread},${quota[3]}),`;
+    const host = quota[scopedReads ? 4 : 3];
+    const readThread = scopedReads
+      ? `\\(0,${escape(quota[2])}\\.L7\\)\\(\\(0,${escape(quota[3])}\\.WT\\)\\(${ID}\\.qX,(${ID})\\)\\)`
+      : `\\(0,${escape(quota[2])}\\._U\\)\\(${ID}\\.qX,(${ID})\\)`;
+    const thread = one(entry.source, new RegExp(`(?:let |,)${escape(host)}=${readThread}`, 'g'), 'adapter thread')[1];
+    const check = `codexLbExternal=codexLbExternalThread(${thread},${host}),`;
     if (hostQuotaReason) {
       const readReason = quota[0].slice(quota[1].length + 1);
       patch(entry, [{ name: 'composer adapter quota reason', before: quota[0], after: check + `codexLbQuotaReason=${readReason},${quota[1]}=codexLbExternal?"":codexLbQuotaReason` }]);
@@ -765,11 +772,12 @@ function transformWebpackWorkspaces(sources) {
   const one = (pattern, label) => unique([...code.matchAll(pattern)], label);
   const requireName = code.match(/^[^(]+\([^,]+,[^,]+,([^,)]+)\)/)[1];
   const imported = id => one(new RegExp(`(${ID})=${esc(requireName)}\\("${id}"\\)`, 'g'), 'sidebar import ' + id)[1];
-  const React = imported('zd8w'), jsx = imported('ABep'), root = imported('OWtl');
-  const projects = imported('FHI1'), threads = imported('r6TF'), native = imported('DZgh');
   const atomModule = unique(webpackAtomModules.filter(id => code.includes(`${requireName}("${id}")`)), 'sidebar atom module');
   const modern = atomModule !== 'zTeN';
-  const atoms = imported(atomModule), priority = imported(modern ? 'gn7T' : 'Gjlg');
+  const scopedReads = atomModule === 'fo2r';
+  const React = imported(scopedReads ? 'AApV' : 'zd8w'), jsx = imported(scopedReads ? 'alUj' : 'ABep'), root = imported('OWtl');
+  const projects = imported('FHI1'), threads = imported('r6TF'), native = imported('DZgh');
+  const atoms = imported(atomModule), priority = imported(scopedReads ? 'ys6k' : modern ? 'gn7T' : 'Gjlg');
   const scopeCall = `(0,${atoms}.gh)(${root}.u)`;
   const selector = one(new RegExp(`(${ID})=\\(0,${esc(atoms)}\\._U\\)\\((${ID})\\.(${ID}),(${ID})\\),\\{orderedPinnedProjectGroups:`, 'g'), 'unified sidebar selector');
   const scope = 'codexLbWorkspaceScope';
@@ -801,7 +809,8 @@ function transformWebpackWorkspaces(sources) {
   const container = one(new RegExp(`function (${ID})\\((${ID})\\)\\{let ${ID}(?:,${ID})*=\\(0,${ID}\\.c\\)\\(\\d+\\),\\{activeThreadKey:${ID},activeThreadIsPinned:`, 'g'), 'native sidebar container');
   code = code.replace(container[0], container[0].replace('{let ', `{${container[2]}=codexLbWorkspace.withControls(${container[2]});let `));
   changes.push({ name: 'workspace sidebar tabs', before: container[0], after: 'workspace controls in shared sidebar container' });
-  const metadataCallback = `(scope,item)=>{let id=item.conversation?.gizmo_id??scope.get(${requireName}("MrGp").zn,item.conversation?.id??item.conversationId);return{localProjects:id==null?[]:Object.values(${requireName}("Wbxh").F6(scope.get,${requireName}("DBCl").Q2Y.LOCAL_PROJECTS)??{}).filter(project=>project.chatGptBacking?.projectId===id)}}`;
+  const conversationProjectModule = scopedReads ? 'Kktf' : 'MrGp', projectStateModule = scopedReads ? 'meUz' : 'DBCl';
+  const metadataCallback = `(scope,item)=>{let id=item.conversation?.gizmo_id??scope.get(${requireName}("${conversationProjectModule}").zn,item.conversation?.id??item.conversationId);return{localProjects:id==null?[]:Object.values(${requireName}("Wbxh").F6(scope.get,${requireName}("${projectStateModule}").Q2Y.LOCAL_PROJECTS)??{}).filter(project=>project.chatGptBacking?.projectId===id)}}`;
   const helper = `const codexLbWorkspace=(${createWorkspaceFilter.toString()})(()=>${React},()=>${jsx},()=>${threads}.hQ,id=>${projects}.eZ(id),id=>${projects}.ky(id),${metadataCallback});`;
   // Custom sections were added upstream. Apply the same membership rule to their rows.
   const custom = `const codexLbWorkspaceBaseFilter=codexLbWorkspace.filterResult,codexLbWorkspaceSections=new WeakMap;codexLbWorkspace.filterResult=(data,scope)=>{let result=codexLbWorkspaceBaseFilter(data,scope);if(result===data||!result.customSectionsState)return result;let cached=codexLbWorkspaceSections.get(result);if(cached)return cached;let allowed=key=>result.conversationByKey.has(key)||result.entries.some(item=>item.kind==="project"&&item.key===key),sections=result.customSectionsState.sections.map(section=>({...section,itemKeys:section.itemKeys.filter(allowed)})).filter(section=>section.itemKeys.length);cached={...result,customSectionsState:{...result.customSectionsState,sections},customSectionItemKeys:new Set(sections.flatMap(section=>section.itemKeys))};codexLbWorkspaceSections.set(result,cached);return cached};`;

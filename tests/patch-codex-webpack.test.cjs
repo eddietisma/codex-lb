@@ -57,6 +57,15 @@ function runFallback(scope,thread){return function(e,{conversationId:t,hostId:h,
 var hooks=n("Q840"), route=n("Sd8U");
 function routeThread(){let active,cache=[],scope=(0,hooks.gh)(route.PR);cache[0]!==scope?(active=(0,route.resolve)(scope),cache[0]=scope):active=cache[1];return active}`);
 
+const scopedUsageFixture = threadKeyUsageFixture
+  .replaceAll('Q840', 'fo2r')
+  .replace('api.i1', 'api.Q8')
+  .replace('route=n("route"), metadata=n("metadata");', 'route=n("route"), metadata=n("metadata"), bindings=n("bindings"), store=n("store");')
+  .replace('var root=n("OWtl");', 'var root=n("OWtl"),threadState=metadata.JN;')
+  .replace('}=props,model=', '}=props,scope=(0,hooks.gh)(route.PR),state=(0,store.L7)((0,bindings.WT)(threadState,key)),model=')
+  .replace('threads=n("threads"), quota=n("a6kU");', 'threads=n("threads"), quota=n("a6kU"), bindings=n("bindings"), store=n("store");')
+  .replace('(0,hooks._U)(threads.qX,thread),reason=(0,hooks._U)(quota.o,host)', '(0,store.L7)((0,bindings.WT)(threads.qX,thread)),reason=(0,store.L7)((0,bindings.WT)(quota.o,host))');
+
 function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost = 'local', thread = 'existing' }, fixture = usageFixture) {
   const { output } = transformWebpackUsage(new Map([['usage.js', fixture]]));
   const modules = vm.runInNewContext(output.get('usage.js').replace('export const ', 'const ') + '\n;__webpack_modules__');
@@ -65,6 +74,9 @@ function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost 
   const imports = {
     qmMi: hooks,
     Q840: hooks,
+    fo2r: hooks,
+    bindings: { WT: (read, input) => () => read(input) },
+    store: { L7: read => read() },
     route,
     Sd8U: route,
     OWtl: { u: 'root' },
@@ -118,19 +130,23 @@ test('the 26.1120 composer uses its own thread rather than the active route for 
   assert.equal(ui.state().sendBlocked, false);
 });
 
-test('thread-key composer and detached fallback use their own conversation, while standalone banners follow the route', () => {
-  const ui = usageEntrypoints({
-    thread: 'external',
-    provider: thread => thread === 'external' ? 'codex-lb' : 'openai',
-  }, threadKeyUsageFixture);
-  const props = { hostId: 'local', collaborationMode: { settings: { model: 'test' } } };
-  assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'openai' } }), true);
-  assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'external' } }), false);
-  assert.equal(ui.state().sendBlocked, false);
-  const scope = { get: (read, input) => read(input) };
-  assert.equal(ui.runFallback(scope, 'openai').fallbackModel, 'test');
-  assert.equal(ui.runFallback(scope, 'external'), undefined);
-});
+for (const [layout, fixture] of [['thread-key', threadKeyUsageFixture], ['scoped reads', scopedUsageFixture]]) {
+  test(`${layout}: composer and fallback use their own thread, while standalone banners follow the route`, () => {
+    const ui = usageEntrypoints({
+      thread: 'external',
+      provider: thread => thread === 'external' ? 'codex-lb' : 'openai',
+    }, fixture);
+    const props = { hostId: 'local', collaborationMode: { settings: { model: 'test' } } };
+    assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'openai' } }), true);
+    assert.equal(ui.ComposerContent({ ...props, threadKey: { threadId: 'external' } }), false);
+    assert.equal(ui.CodexComposerAdapter('openai').submitDisabled, 'reserve-limit,usage-limit');
+    assert.equal(ui.CodexComposerAdapter('external').submitDisabled, '');
+    assert.equal(ui.state().sendBlocked, false);
+    const scope = { get: (read, input) => read(input) };
+    assert.equal(ui.runFallback(scope, 'openai').fallbackModel, 'test');
+    assert.equal(ui.runFallback(scope, 'external'), undefined);
+  });
+}
 
 test('the first-party exception on the new layout stays limited to dictation and navigation', () => {
   const { check } = usageEntrypoints({});
