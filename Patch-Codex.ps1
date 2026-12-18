@@ -316,7 +316,9 @@ function createWorkspaceFilter(react, jsx, threadAtom, projectKey, chatProjectKe
     if (previous?.selection === selection && previous.scope === scope && previous.membership === membership) return previous.result;
     const allowed = key => allowedProjects.has(key) || conversationByKey.has(key);
     const layout = { ...data.layout };
-    for (const key of ['pinnedKeys', 'projectKeys', 'chatKeys']) layout[key] = layout[key].filter(allowed);
+    for (const key of ['pinnedKeys', 'projectKeys', 'chatKeys', 'projectChatKeys']) {
+      if (Array.isArray(layout[key])) layout[key] = layout[key].filter(allowed);
+    }
     for (const key of ['chatAttentionStates', 'projectAttentionStates']) {
       if (layout[key] instanceof Map) layout[key] = new Map([...layout[key]].filter(([key]) => allowed(key)));
     }
@@ -336,6 +338,12 @@ function createWorkspaceFilter(react, jsx, threadAtom, projectKey, chatProjectKe
       codexProjectGroups: data.codexProjectGroups.filter(keepGroup),
       chatGptProjectTargets: data.chatGptProjectTargets.filter(item => allowedProjects.has(chatProjectKey(item.project.gizmo.id))),
     };
+    if (data.visibleCustomSections) {
+      result.visibleCustomSections = data.visibleCustomSections.map(section => ({
+        ...section, itemKeys: section.itemKeys.filter(allowed),
+      })).filter(section => section.itemKeys.length);
+      result.customSectionItemKeys = new Set(result.visibleCustomSections.flatMap(section => section.itemKeys));
+    }
     cache.set(data, { selection, scope, membership, result });
     return result;
   }
@@ -439,7 +447,7 @@ function createWorkspaceFilter(react, jsx, threadAtom, projectKey, chatProjectKe
       return result;
     }, [data, scope, folders, membership]);
   }
-  function filterPriority(items, scope) {
+  function filterPriority(items, scope, keepEmpty = false) {
     const folders = selectedFolders(useWorkspace());
     function allowed(item) {
       if (!folders?.length) return folders === null;
@@ -455,11 +463,17 @@ function createWorkspaceFilter(react, jsx, threadAtom, projectKey, chatProjectKe
       return items.flatMap(item => {
         if (!item.items) return allowed(item) ? [item] : [];
         const visible = item.items.filter(allowed);
-        return visible.length ? [{ ...item, items: visible }] : [];
+        return visible.length || keepEmpty ? [{ ...item, items: visible }] : [];
       });
-    }, [items, scope, folders, membership]);
+    }, [items, scope, folders, membership, keepEmpty]);
   }
-  return { filterResult, filter, filterNative, filterPriority, matches, withControls, Controls,
+  function filterPriorityPage(page, scope) {
+    const sections = filterPriority(page?.sections, scope, true);
+    const visibleItems = filterPriority(page?.visibleItems, scope);
+    return react().useMemo(() => page == null || sections === page.sections ? page : { ...page, sections, visibleItems },
+      [page, sections, visibleItems]);
+  }
+  return { filterResult, filter, filterNative, filterPriority, filterPriorityPage, matches, withControls, Controls,
     active: () => JSON.stringify([state.active, selectedFolders()]) };
 }
 function transformWorkspaces(source) {
@@ -609,17 +623,20 @@ function transformWebpackUsage(sources) {
   const target = select(entry => entry.source.includes('return{activeWorkspaceRoot:') && entry.source.includes('conversationHostId:'), 'execution target')[0];
   const config = select(entry => entry.source.includes('"user-saved-config"') && entry.source.includes('failClosed') === false && /\(\{cwd:\w+=null,hostId:/.test(entry.source), 'effective config')[0];
   const provider = select(entry => entry.source.includes('.modelProvider||null'), 'thread provider')[0];
-  const targetSymbol = one(target.source, new RegExp(`let (${ID})=\\(0,${ID}\\.(?:i1|Q8)\\)\\(.{0,750}?return\\{activeWorkspaceRoot:`, 'g'), 'target atom')[1];
-  const configSymbol = one(config.source, new RegExp(`(?:let |,)(${ID})=\\(0,${ID}\\.vU\\)\\(${ID}\\.${ID},\\(\\{cwd:`, 'g'), 'config atom')[1];
+  const memberCall = (alias, method, direct) => direct ? `${alias}\\.${method}\\(` : `\\(0,${alias}\\.${method}\\)\\(`;
+  const targetAtom = one(target.source, new RegExp(`let (${ID})=(?:${memberCall(ID, '(?:i1|Q8)', false)}|(${memberCall(ID, 'Q', true)})).{0,750}?return\\{activeWorkspaceRoot:`, 'g'), 'target atom');
+  const configSymbol = one(config.source, new RegExp(`(?:let |,)(${ID})=(?:${memberCall(ID, 'vU', false)}|${memberCall(ID, 'O', true)})${ID}\\.${ID},\\(\\{cwd:`, 'g'), 'config atom')[1];
   const providerSymbol = one(provider.source, new RegExp(`(${ID})=${ID}\\(\\(\\{summary:(${ID})\\}\\)=>\\2\\.modelProvider\\|\\|null\\)`, 'g'), 'provider atom')[1];
   const refs = {
-    target: [target.id, exported(target, targetSymbol, 'target export')],
+    target: [target.id, exported(target, targetAtom[1], 'target export')],
     config: [config.id, exported(config, configSymbol, 'config export')],
     provider: [provider.id, exported(provider, providerSymbol, 'provider export')],
   };
   const composer = select(entry => entry.source.includes('dataUpdatedAt:') && entry.source.includes('isUsageBannerEnabled:') && entry.source.includes('rateLimitWarningThreshold:') && entry.source.includes('selectedModel:') && entry.source.includes('ComposerContent:'), 'composer');
   const importedModule = (entry, local, label) => one(entry.source, new RegExp(`(?:[ ,])${escape(local)}=${escape(entry.args[2])}\\("([^"]+)"\\)`, 'g'), label)[1];
-  const usageHead = (entry, label) => one(entry.source, new RegExp(`sendBlocked:${ID}\\}=function\\((${ID})\\)\\{let .{0,150}?\\{hostId:(${ID}),selectedModel:(${ID})(?:,settings:${ID})?\\}=\\1,(${ID})=void 0===\\2\\?"local":\\2,(${ID})=\\(0,(${ID})\\.gh\\)\\((${ID})\\.(${ID})\\)([;,])`, 'g'), label);
+  const shortExports = Boolean(targetAtom[2]);
+  const scopeHook = shortExports ? 'g' : 'gh', atomHook = shortExports ? '_' : '_U';
+  const usageHead = (entry, label) => one(entry.source, new RegExp(`sendBlocked:${ID}\\}=function\\((${ID})\\)\\{let .{0,150}?\\{hostId:(${ID}),selectedModel:(${ID})(?:,settings:${ID})?\\}=\\1,(${ID})=void 0===\\2\\?"local":\\2,(${ID})=${memberCall(`(${ID})`, scopeHook, shortExports)}(${ID})\\.(${ID})\\)([;,])`, 'g'), label);
   const quotaHead = usageHead(composer[0], 'usage hook');
   const atomModule = importedModule(composer[0], quotaHead[6], 'atom hooks module');
   if (!webpackAtomModules.includes(atomModule)) throw new Error('Unsupported webpack atom hooks module: ' + atomModule);
@@ -640,7 +657,7 @@ function transformWebpackUsage(sources) {
       scopeModule = 'Sd8U';
       scopeAlias = importFrom(scopeModule);
     }
-    const resolvePattern = new RegExp(`(${ID})=\\(0,${escape(hooks)}\\.gh\\)\\(${escape(scopeAlias)}\\.(${ID})\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=\\(0,${escape(scopeAlias)}\\.(${ID})\\)\\(\\1\\)`, 'g');
+    const resolvePattern = new RegExp(`(${ID})=${memberCall(escape(hooks), scopeHook, shortExports)}${escape(scopeAlias)}\\.(${ID})\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=${memberCall(escape(scopeAlias), `(${ID})`, shortExports)}\\1\\)`, 'g');
     const resolvers = new Map([...routeEntry.source.matchAll(resolvePattern)]
       .filter(match => threadKeyProp || match[2] === scopeAtom).map(match => [match[2] + '.' + match[3], match.slice(2)]));
     assert.equal(resolvers.size, 1, 'Unsupported webpack route thread resolver');
@@ -652,7 +669,7 @@ function transformWebpackUsage(sources) {
     const req = entry.args[2];
     if (!req) throw new Error('Missing webpack require');
     const ref = ([id, key]) => `${req}(${JSON.stringify(id)})[${JSON.stringify(key)}]`;
-    return `function codexLbExternalThread(thread,host,read=${req}(${JSON.stringify(atomModule)})._U){let target=read(${ref(refs.target)},thread),config=read(${ref(refs.config)},{cwd:target.cwd,hostId:thread==null?target.hostId:host}),provider=read(${ref(refs.provider)},thread);return (thread==null||target.hostId===host)&&(provider??config.data?.model_provider)==="codex-lb"}function codexLbCurrentThread(){return ${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeResolver)}](${req}(${JSON.stringify(atomModule)}).gh(${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeAtom)}]))}`;
+    return `function codexLbExternalThread(thread,host,read=${req}(${JSON.stringify(atomModule)}).${atomHook}){let target=read(${ref(refs.target)},thread),config=read(${ref(refs.config)},{cwd:target.cwd,hostId:thread==null?target.hostId:host}),provider=read(${ref(refs.provider)},thread);return (thread==null||target.hostId===host)&&(provider??config.data?.model_provider)==="codex-lb"}function codexLbCurrentThread(){return ${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeResolver)}](${req}(${JSON.stringify(atomModule)}).${scopeHook}(${req}(${JSON.stringify(scopeModule)})[${JSON.stringify(scopeAtom)}]))}`;
   };
   const patch = (entry, edits, injectHelpers = true) => {
     let code = entry.source;
@@ -676,7 +693,8 @@ function transformWebpackUsage(sources) {
     let before, after, invocation = end[4];
     const edits = [];
     if (threadKeyProp) {
-      const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},(?:${ID}=\\(0,${ID}\\.gh\\)\\(${ID}\\.PR\\),${ID}=\\(0,${ID}\\.L7\\)\\(\\(0,${ID}\\.WT\\)\\(${ID},\\1\\)\\),)?${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
+      const setup = shortExports ? `${ID}=${ID}\\.g\\(${ID}\\.P\\),${ID}=${ID}\\.L\\(${ID}\\.W\\(${ID},\\1\\)\\),${ID}=\\(0,${ID}\\.use\\)\\(${ID}\\.${ID}\\),` : `(?:${ID}=\\(0,${ID}\\.gh\\)\\(${ID}\\.PR\\),${ID}=\\(0,${ID}\\.L7\\)\\(\\(0,${ID}\\.WT\\)\\(${ID},\\1\\)\\),)?`;
+      const thread = one(entry.source.slice(Math.max(0, head.index - 550), head.index), new RegExp(`threadKey:(${ID}),usageBannerOptions:${ID},\\.\\.\\.${ID}\\}=${ID},${setup}${ID}=${ID}\\?\\.settings\\.model\\?\\?null,\\{[^{}]{0,220}$`, 'g'), 'composer thread key')[1];
       before = head[0];
       // Capture the key at the call site; minification can reuse its name inside the hook.
       invocation = end[4].slice(0, -1) + `,codexLbThreadKey:${thread}}`;
@@ -722,13 +740,13 @@ function transformWebpackUsage(sources) {
     const quotaAlias = one(entry.source, new RegExp(`(${ID})=${escape(entry.args[2])}\\("a6kU"\\)`, 'g'), 'adapter workspace quota import')[1];
     const scopedReads = atomModule === 'fo2r';
     const quota = scopedReads
-      ? one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\.L7\\)\\(\\(0,(${ID})\\.WT\\)\\(${escape(quotaAlias)}\\.o,(${ID})\\)\\)`, 'g'), 'adapter scoped quota reason')
+      ? one(entry.source, new RegExp(`(${ID})=${memberCall(`(${ID})`, shortExports ? 'L' : 'L7', shortExports)}${memberCall(`(${ID})`, shortExports ? 'W' : 'WT', shortExports)}${escape(quotaAlias)}\\.o,(${ID})\\)\\)`, 'g'), 'adapter scoped quota reason')
       : hostQuotaReason
       ? one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\._U\\)\\(${escape(quotaAlias)}\\.o,(${ID})\\)`, 'g'), 'adapter quota reason')
       : one(entry.source, new RegExp(`(${ID})=\\(0,(${ID})\\.Ul\\)\\("local"===(${ID})&&${escape(quotaAlias)}\\.U\\)`, 'g'), 'adapter quota');
     const host = quota[scopedReads ? 4 : 3];
     const readThread = scopedReads
-      ? `\\(0,${escape(quota[2])}\\.L7\\)\\(\\(0,${escape(quota[3])}\\.WT\\)\\(${ID}\\.qX,(${ID})\\)\\)`
+      ? `${memberCall(escape(quota[2]), shortExports ? 'L' : 'L7', shortExports)}${memberCall(escape(quota[3]), shortExports ? 'W' : 'WT', shortExports)}${ID}\\.${shortExports ? 'n9' : 'qX'},(${ID})\\)\\)`
       : `\\(0,${escape(quota[2])}\\._U\\)\\(${ID}\\.qX,(${ID})\\)`;
     const thread = one(entry.source, new RegExp(`(?:let |,)${escape(host)}=${readThread}`, 'g'), 'adapter thread')[1];
     const check = `codexLbExternal=codexLbExternalThread(${thread},${host}),`;
@@ -765,13 +783,47 @@ function transformWebpackWorkspaces(sources) {
     for (const [id, fn] of Object.entries(table)) modules.push({ file, id, code: fn.toString() });
   }
   const unique = (items, label) => { assert.equal(items.length, 1, 'Unsupported app layout: ' + label); return items[0]; };
-  const sidebar = unique(modules.filter(item => item.code.includes('{orderedPinnedProjectGroups:') && item.code.includes('activeThreadIsPinned:')), 'webpack sidebar');
-  const metadata = unique(modules.filter(item => item.code.includes('localProjects:') && item.code.includes('resolvedProjectsWithThreads:[') && item.code.includes('orderedPinnedProjectGroups:')), 'webpack workspace metadata');
+  const sidebar = unique(modules.filter(item => item.code.includes('activeThreadIsPinned:') &&
+    (item.code.includes('{orderedPinnedProjectGroups:') || /\{layout:\w+,entries:\w+,projectFilters:/.test(item.code))), 'webpack sidebar');
+  const metadata = unique(modules.filter(item => item.code.includes('localProjects:') && item.code.includes('resolvedProjectsWithThreads:') && item.code.includes('orderedPinnedProjectGroups:')), 'webpack workspace metadata');
   const ID = '[A-Za-z_$][\\w$]*', esc = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let code = sidebar.code;
   const one = (pattern, label) => unique([...code.matchAll(pattern)], label);
   const requireName = code.match(/^[^(]+\([^,]+,[^,]+,([^,)]+)\)/)[1];
   const imported = id => one(new RegExp(`(${ID})=${esc(requireName)}\\("${id}"\\)`, 'g'), 'sidebar import ' + id)[1];
+  if (!code.includes('{orderedPinnedProjectGroups:')) {
+    const react = imported('PsLZ'), jsx = imported('Kkz8'), atoms = imported('fo2r'), root = imported('OWtl');
+    const selector = imported(metadata.id), native = imported('DZgh'), scoped = imported('RqCy'), store = imported('vGdt');
+    const threads = imported('r6TF'), projects = imported('FHI1'), priority = imported('ys6k');
+    const scope = `${atoms}.g(${root}.u)`;
+    const wrap = (pattern, count, filter, label) => {
+      const matches = [...code.matchAll(pattern)];
+      assert.equal(matches.length, count, 'Unsupported app layout: ' + label);
+      code = code.replace(pattern, (_, read) => _.replace(read, `codexLbWorkspace.${filter}(${read},${scope})`));
+      changes.push({ name: label });
+    };
+    const read = `${esc(atoms)}\\._\\(`;
+    wrap(new RegExp(`(${read}${esc(selector)}\\.O,${ID}\\))(?=,\\{layout:${ID},entries:${ID},projectFilters:)`, 'g'), 1, 'filterResult', 'workspace sidebar filtering');
+    wrap(new RegExp(`(${read}${esc(native)}\\.\\$,${ID}\\))`, 'g'), 2, 'filterNative', 'workspace native sidebar filtering');
+    wrap(new RegExp(`(${read}${esc(priority)}\\.(?:B|f),${ID}\\)|${esc(store)}\\.L\\(${esc(scoped)}\\.W\\(${esc(priority)}\\.j,${ID}\\)\\))`, 'g'), 3, 'filterPriority', 'workspace priority filtering');
+    wrap(new RegExp(`(${read}${esc(priority)}\\.I,${ID}\\))(?=,${ID}=)`, 'g'), 1, 'filterPriorityPage', 'workspace priority sections');
+    const container = one(new RegExp(`function ${ID}\\((${ID})\\)\\{let ${ID}(?:,${ID})*=\\(0,${ID}\\.c\\)\\(\\d+\\),\\{activeThreadKey:${ID},activeThreadIsPinned:`, 'g'), 'native sidebar container');
+    code = code.replace(container[0], container[0].replace('{let ', `{${container[1]}=codexLbWorkspace.withControls(${container[1]});let `));
+    changes.push({ name: 'workspace sidebar tabs' });
+    const metadataCallback = `(scope,item)=>{let id=item.conversation?.gizmo_id??scope.get(${requireName}("Kktf").S,item.conversation?.id??item.conversationId);return{localProjects:id==null?[]:Object.values(${requireName}("Wbxh").F(scope.get,${requireName}("wS3P").h6.LOCAL_PROJECTS)??{}).filter(project=>project.chatGptBacking?.projectId===id)}}`;
+    const helper = `const codexLbWorkspace=(${createWorkspaceFilter.toString()})(()=>${react},()=>${jsx},()=>${threads}.h,id=>${projects}.e(id),id=>${projects}.k(id),${metadataCallback});`;
+    code = code.replace('{', () => '{' + helper);
+    output.set(sidebar.file, sources.get(sidebar.file).replace(sidebar.code, () => code));
+    const local = unique([...metadata.code.matchAll(new RegExp(`localProjects:(${ID}),resolvedProjectsWithThreads:(${ID}),tasks:`, 'g'))], 'project roots');
+    const projectReturn = unique([...metadata.code.matchAll(new RegExp(`return\\{tasks:${ID},localProjects:${esc(local[1])},links:`, 'g'))], 'project projection');
+    const projectionReturn = unique([...metadata.code.matchAll(new RegExp(`return\\{\\.\\.\\.(${ID})\\.projection,projectOrder:`, 'g'))], 'layout projection');
+    const changedMetadata = metadata.code
+      .replace(projectReturn[0], `return{codexLbAllProjectGroups:${local[2]},` + projectReturn[0].slice(7))
+      .replace(projectionReturn[0], `return{codexLbLocalProjects:${projectionReturn[1]}.projects.localProjects,codexLbAllProjectGroups:${projectionReturn[1]}.projects.codexLbAllProjectGroups,` + projectionReturn[0].slice(7));
+    output.set(metadata.file, (output.get(metadata.file) ?? sources.get(metadata.file)).replace(metadata.code, () => changedMetadata));
+    changes.push({ name: 'workspace repository metadata' });
+    return { output, changes };
+  }
   const atomModule = unique(webpackAtomModules.filter(id => code.includes(`${requireName}("${id}")`)), 'sidebar atom module');
   const modern = atomModule !== 'zTeN';
   const scopedReads = atomModule === 'fo2r';
@@ -832,16 +884,40 @@ function transformWebpackPermissions(sources) {
   for (const [asset, source] of sources) {
     if (!source.includes('sourcePermissionSelection:')) continue;
     const modules = require('node:vm').runInNewContext(source.replaceAll('export const ', 'const ') + '\n;__webpack_modules__', Object.create(null), { timeout: 1000 });
-    if (!modules.eYlV) continue;
-    const originalModule = modules.eYlV.toString();
+    const resolverModule = modules.eYlV ?? modules.A8df;
+    if (!resolverModule) continue;
+    const shortExports = !modules.eYlV;
+    const originalModule = resolverModule.toString();
     const calls = [...originalModule.matchAll(new RegExp(`sourcePermissionSelection:(${ID})\\(`, 'g'))];
-    assert.equal(calls.length, 2, 'Unsupported webpack delegated permission call sites');
-    assert.equal(calls[0][1], calls[1][1], 'Unsupported webpack delegated permission resolver');
+    assert.equal(calls.length, shortExports ? 1 : 2, 'Unsupported webpack delegated permission call sites');
+    if (!shortExports) assert.equal(calls[0][1], calls[1][1], 'Unsupported webpack delegated permission resolver');
     const name = calls[0][1];
     const at = originalModule.indexOf('function ' + name + '(');
     const end = originalModule.indexOf('function ', at + 9);
     assert(at >= 0 && end > at, 'Unsupported webpack delegated permission helper');
     const original = originalModule.slice(at, end).trimEnd();
+    if (shortExports) {
+      const m = original.match(new RegExp(`^function ${esc(name)}\\((${ID}),(${ID}),(${ID}),(${ID}),(${ID})\\)\\{if\\(null==\\2\\)return null;let (${ID})=(${ID})\\.uL\\(\\2\\);if\\(null!=\\4\\)\\{if\\(\\4!==\\3\\)return null\\}else if\\(\\1\\.get\\((${ID})\\.u,\\6\\)!==\\3\\)return null;let (${ID})=\\1\\.get\\(\\8\\.d,\\6\\),(${ID})=\\1\\.get\\(\\8\\.t,\\6\\),(${ID})=null!=\\5&&\\10===\\5&&\\1\\.get\\(${ID}\\.a,\\3\\)\\?${ID}\\.o\\(\\9,\\1\\.get\\(\\8\\.uw,\\6\\)\\):\\9;if\\(null==\\11\\)return null;let (${ID})=\\7\\.fD\\(\\11\\);return null==\\12\\?null:\\{agentMode:\\12,reviewer:\\1\\.get\\(\\8\\.Yq,\\6\\)\\?\\?\\11\\.approvalsReviewer,next:\\1\\.get\\(\\8\\.uw,\\6\\),permissions:\\11,permissionProfileId:\\11\\.activePermissionProfile\\?\\.id\\?\\?null,sourceCwd:\\10\\}\\}$`));
+      assert(m, 'Unsupported webpack delegated permission helper changed');
+      const [, scope, thread, host, sourceHost, , key, threadApi, atoms, permissions, sourceCwd] = m;
+      const clients = new Set([...originalModule.matchAll(new RegExp(`await (${ID})\\.V\\(${ID},${ID}\\)\\.sendRequest\\("config/read"`, 'g'))].map(match => match[1]));
+      assert.equal(clients.size, 1, 'Unsupported webpack owning app-server client');
+      const [client] = clients;
+      const second = [...originalModule.matchAll(new RegExp(`let ${ID}=${esc(name)}\\(${ID},${ID},${ID},${ID},${ID}\\);`, 'g'))];
+      assert.equal(second.length, 1, 'Unsupported webpack worktree permission call');
+      const fallbackAt = original.indexOf(`let ${permissions}=`);
+      const checked = `let codexLbSource=await codexLbReadSourcePermissions({sourceHostId:${sourceHost}??${scope}.get(${atoms}.u,${key}),destinationHostId:${host},sourceThreadId:${key},client:${client}.V(${scope},${host}),toAgentMode:${threadApi}.fD});if(codexLbSource==null)return null;`;
+      const replacement = 'async ' + original.slice(0, original.indexOf('if(null!=', original.indexOf(`${threadApi}.uL(`))) + checked + original.slice(fallbackAt)
+        .replace(`${scope}.get(${atoms}.d,${key}),${sourceCwd}=${scope}.get(${atoms}.t,${key})`, `codexLbSource.permissions,${sourceCwd}=codexLbSource.sourceCwd`);
+      const changed = originalModule.replace(original, () => replacement)
+        .replace(calls[0][0], `sourcePermissionSelection:await ${name}(`)
+        .replace(second[0][0], text => text.replace('=', '=await '))
+        .replace('{', `{const codexLbReadSourcePermissions=(${readSourcePermissionSelection.toString()});`);
+      assert.equal(source.split(originalModule).length, 2, 'Ambiguous webpack delegated permissions module');
+      output.set(asset, source.replace(originalModule, () => changed));
+      copies++;
+      continue;
+    }
     const pattern = new RegExp(`^function ${esc(name)}\\((${ID}),(${ID}),(${ID}),(${ID}),(${ID})\\)\\{if\\(null==\\2\\)return null;let (${ID})=\\(0,(${ID})\\.JXB\\)\\(\\2\\);if\\(null!=\\4\\)\\{if\\(\\4!==\\3\\)return null\\}else if\\(\\1\\.get\\((${ID})\\.Qk,\\6\\)!==\\3\\)return null;let (${ID})=\\1\\.get\\(\\8\\.we,\\6\\),(${ID})=\\1\\.get\\(\\8\\.JN,\\6\\),(${ID})=null!=\\5&&\\10===\\5&&\\1\\.get\\((${ID})\\.a,\\3\\)\\?\\(0,(${ID})\\.o\\)\\(\\9,\\1\\.get\\(\\8\\.h2,\\6\\)\\):\\9;if\\(null==\\11\\)return null;let (${ID})=\\(0,\\7\\.weu\\)\\(\\11\\);return null==\\14\\?null:\\{agentMode:\\14,permissions:\\11,permissionProfileId:\\11\\.activePermissionProfile\\?\\.id\\?\\?null,sourceCwd:\\10\\}\\}$`);
     const m = original.match(pattern);
     assert(m, 'Unsupported webpack delegated permission helper changed');

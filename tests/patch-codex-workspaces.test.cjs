@@ -85,6 +85,18 @@ test('one workspace includes several explicit folders and their linked projects'
   assert.equal(data.layout.pinnedKeys.length, 2);
 });
 
+test('the split sidebar projection filters project chats and custom sections together', () => {
+  const { data, scope, filter } = fixture();
+  const hsb = threadKey('hsb'), roar = threadKey('roar');
+  data.layout.projectChatKeys = [hsb, roar];
+  data.visibleCustomSections = [{ id: 'mixed', itemKeys: [hsb, roar] }, { id: 'other', itemKeys: [roar] }];
+  const result = filter.filter(data, scope, hsbFolders);
+  assert.deepEqual(result.layout.projectChatKeys, [hsb]);
+  assert.deepEqual(result.visibleCustomSections, [{ id: 'mixed', itemKeys: [hsb] }]);
+  assert.deepEqual([...result.customSectionItemKeys], [hsb]);
+  assert.equal(filter.filter(data, scope, null), data);
+});
+
 test('Windows paths normalize slash and case, require a path boundary, and accept drive roots', () => {
   const { filter } = fixture();
   assert(filter.matches({ cwd: 'f:\\hsb\\search\\src' }, ['F:/HSB/']));

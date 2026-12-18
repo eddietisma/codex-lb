@@ -66,17 +66,32 @@ const scopedUsageFixture = threadKeyUsageFixture
   .replace('threads=n("threads"), quota=n("a6kU");', 'threads=n("threads"), quota=n("a6kU"), bindings=n("bindings"), store=n("store");')
   .replace('(0,hooks._U)(threads.qX,thread),reason=(0,hooks._U)(quota.o,host)', '(0,store.L7)((0,bindings.WT)(threads.qX,thread)),reason=(0,store.L7)((0,bindings.WT)(quota.o,host))');
 
+const shortExportUsageFixture = scopedUsageFixture
+  .replace('(0,api.Q8)(', 'api.Q(')
+  .replace('(0,api.vU)(', 'api.O(')
+  .replaceAll('(0,hooks.gh)(', 'hooks.g(')
+  .replaceAll('route.PR', 'route.P')
+  .replace('(0,route.resolve)(', 'route.resolve(')
+  .replace('(0,store.L7)((0,bindings.WT)(threadState,key)),model=', 'store.L(bindings.W(threadState,key)),context=(0,react.use)(root.u),model=')
+  .replace('threadState=metadata.JN;', 'threadState=metadata.JN,react=n("react");')
+  .replaceAll('(0,store.L7)(', 'store.L(')
+  .replaceAll('(0,bindings.WT)(', 'bindings.W(')
+  .replace('threads.qX', 'threads.n9');
+
 function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost = 'local', thread = 'existing' }, fixture = usageFixture) {
   const { output } = transformWebpackUsage(new Map([['usage.js', fixture]]));
   const modules = vm.runInNewContext(output.get('usage.js').replace('export const ', 'const ') + '\n;__webpack_modules__');
   const hooks = { _U: (read, input) => read(input), gh: () => ({ value: { kind: 'local' } }) };
+  const bind = (read, input) => () => read(input);
+  const read = atom => atom();
   const route = { resolve: () => thread };
   const imports = {
     qmMi: hooks,
     Q840: hooks,
-    fo2r: hooks,
-    bindings: { WT: (read, input) => () => read(input) },
-    store: { L7: read => read() },
+    fo2r: { ...hooks, _: hooks._U, g: hooks.gh },
+    bindings: { WT: bind, W: bind },
+    store: { L7: read, L: read },
+    react: { use: () => null },
     route,
     Sd8U: route,
     OWtl: { u: 'root' },
@@ -84,7 +99,7 @@ function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost 
     config: { configAtom: () => ({ data: { model_provider: configuredProvider } }) },
     provider: { threadProvider: typeof provider === 'function' ? provider : () => provider },
     metadata: { JN: () => '/repo', SG: () => null },
-    threads: { qX: () => 'local' },
+    threads: { qX: () => 'local', n9: () => 'local' },
     a6kU: { o: () => 'reserve-limit,usage-limit' },
   };
   const load = id => {
@@ -130,7 +145,9 @@ test('the 26.1120 composer uses its own thread rather than the active route for 
   assert.equal(ui.state().sendBlocked, false);
 });
 
-for (const [layout, fixture] of [['thread-key', threadKeyUsageFixture], ['scoped reads', scopedUsageFixture]]) {
+for (const [layout, fixture] of [
+  ['thread-key', threadKeyUsageFixture], ['scoped reads', scopedUsageFixture], ['short exports', shortExportUsageFixture],
+]) {
   test(`${layout}: composer and fallback use their own thread, while standalone banners follow the route`, () => {
     const ui = usageEntrypoints({
       thread: 'external',
@@ -179,13 +196,13 @@ function entrypoints(code, permissions, adjusted) {
     async getFollowUpContext() { return { cwd: 'F:/project' }; },
   };
   const imports = {
-    thread: { JXB: value => value, weu: value => value.mode },
-    atoms: { Qk: 'host', we: 'permissions', JN: 'cwd', h2: 'extra' },
+    thread: { JXB: value => value, weu: value => value.mode, uL: value => value, fD: value => value.mode },
+    atoms: { Qk: 'host', we: 'permissions', JN: 'cwd', h2: 'extra', u: 'host', d: 'permissions', t: 'cwd', uw: 'extra', Yq: 'reviewer' },
     feature: { a: 'feature' }, adjust: { o: value => adjusted ?? value }, client: { V: () => client },
   };
   const modules = vm.runInNewContext(code.replaceAll('export const ', 'const ') + '\n;__webpack_modules__');
   const exports = {};
-  modules.eYlV({}, exports, name => imports[name]);
+  (modules.eYlV ?? modules.A8df)({}, exports, name => imports[name]);
   return exports;
 }
 
@@ -198,6 +215,25 @@ test('webpack delegated permissions use canonical server state and preserve the 
   assert.equal((await entry.worktree(scope, 'source', 'local')).sourcePermissionSelection.permissions, permissions);
   assert.equal((await entry.local(scope, 'source', 'local', null, 'F:/project')).sourcePermissionSelection.permissions, adjusted);
   assert.equal((await entry.local(scope, 'source', 'local', 'remote')).sourcePermissionSelection, null);
+});
+
+test('new delegated resolver preserves reviewer state and verifies the owning server when UI state is missing', async () => {
+  const updated = source.replace('eYlV(e,t,n)', 'A8df(e,t,n)')
+    .replace('(0,u.V)(', 'u.V(').replace('(0,i.JXB)(', 'i.uL(')
+    .replace('p.Qk', 'p.u').replace('p.we', 'p.d').replace('p.JN', 'p.t').replace('p.h2', 'p.uw')
+    .replace('(0,b.o)(', 'b.o(').replace('(0,i.weu)(', 'i.fD(')
+    .replace('agentMode:c,permissions:d', 'agentMode:c,reviewer:e.get(p.Yq,o)??d.approvalsReviewer,next:e.get(p.uw,o),permissions:d')
+    .replace('return {sourcePermissionSelection:J(e,t,n,r)}', 'let q=J(e,t,n,r,a);return {sourcePermissionSelection:q}')
+    .replace('async function worktree(e,t,n,r)', 'async function worktree(e,t,n,r,a)');
+  const { output } = transformed(new Map([['fixture.js', updated]]));
+  const permissions = { mode: 'auto', approvalsReviewer: 'user' };
+  const entry = entrypoints(output.get('fixture.js'), permissions);
+  const scope = { get: atom => atom === 'extra' ? 'next' : null };
+  const result = (await entry.worktree(scope, 'source', 'local')).sourcePermissionSelection;
+  assert.equal(result.permissions, permissions);
+  assert.equal(result.reviewer, 'user');
+  assert.equal(result.next, 'next');
+  assert.equal((await entry.local(scope, 'source', 'remote')).sourcePermissionSelection, null);
 });
 
 test('webpack duplicate chunks are all patched and changed resolver layouts fail', () => {
