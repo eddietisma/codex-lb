@@ -1488,6 +1488,34 @@ async def test_model_context_window_override_clamped_to_max_context_window(async
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upstream_limit, expected", [(None, 350_000), (200_000, 200_000)])
+async def test_native_auto_compaction_limit_does_not_change_context_window(
+    async_client, monkeypatch, upstream_limit, expected
+):
+    from app.core.config.settings import get_settings
+    from app.modules.proxy import api as proxy_api_module
+
+    settings = get_settings().model_copy(update={"model_auto_compact_token_limits": {"gpt-5.4": 350_000}})
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    raw = _raw_with_max_context_window(872_000)
+    raw["auto_compact_token_limit"] = upstream_limit
+    await get_model_registry().update({"pro": [_make_upstream_model("gpt-5.4", raw=raw)]})
+    await _put_context_window_override(async_client, "gpt-5.4", 872_000)
+
+    resp = await async_client.get("/backend-api/codex/models")
+    assert resp.status_code == 200
+    entry = next(m for m in resp.json()["models"] if m["slug"] == "gpt-5.4")
+    assert entry["context_window"] == entry["max_context_window"] == 872_000
+    assert entry["auto_compact_token_limit"] == expected
+
+    resp = await async_client.get("/v1/models")
+    assert resp.status_code == 200
+    entry = next(m for m in resp.json()["data"] if m["id"] == "gpt-5.4")
+    assert entry["metadata"]["input_context_window"] == 872_000
+    assert "auto_compact_token_limit" not in entry["metadata"]
+
+
+@pytest.mark.asyncio
 async def test_model_context_window_override_applies_to_codex_models_data_alias(async_client):
     registry = get_model_registry()
     models = [_make_upstream_model("gpt-5.4")]

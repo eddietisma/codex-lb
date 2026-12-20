@@ -4258,6 +4258,13 @@ def _to_codex_model_entry(
     if effective_cw != model.context_window and "max_context_window" in extra:
         extra["max_context_window"] = effective_cw
 
+    compact_limit = get_settings().model_auto_compact_token_limits.get(model.slug)
+    if compact_limit is not None:
+        upstream_limit = extra.get("auto_compact_token_limit")
+        if type(upstream_limit) is int and upstream_limit > 0:
+            compact_limit = min(compact_limit, upstream_limit)
+        extra["auto_compact_token_limit"] = min(compact_limit, effective_cw)
+
     return CodexModelEntry(
         slug=model.slug,
         display_name=model.display_name,

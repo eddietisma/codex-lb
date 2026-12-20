@@ -432,6 +432,7 @@ class Settings(BaseSettings):
     # a ``model_context_window_overrides`` dashboard row wins for its slug; slugs
     # without a row still read this dict.
     model_context_window_overrides: Annotated[dict[str, int], NoDecode] = Field(default_factory=dict)
+    model_auto_compact_token_limits: dict[str, Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=dict)
     # Deployment-specific upstream model names; exact substitutions, disabled by default.
     model_redirects: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict)
     # T1 (topology). Raw socket-peer CIDRs allowed to call the proxy without an

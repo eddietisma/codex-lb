@@ -2,7 +2,9 @@
 
 ## Purpose
 Governs the model catalogs codex-lb serves to Codex-native and OpenAI-compatible clients, and how those catalogs feed routing. Fresh instances need a usable bootstrap catalog before the first upstream refresh, refreshed upstream data must then stay authoritative and replica-coherent, and catalog metadata (context windows, speed tiers, reasoning efforts, model-source identity) must be preserved exactly so clients can parse it. It also fixes how per-account catalog knowledge constrains or degrades pooled routing without falsely excluding accounts.
+
 ## Requirements
+
 ### Requirement: Bootstrap model catalog is available before refresh
 
 Before the first successful upstream model-registry refresh, the system MUST
@@ -1465,3 +1467,12 @@ restrictions, and authoritative model suppression MUST retain precedence.
 - **WHEN** a client discovers models
 - **THEN** refreshed metadata supersedes the bootstrap entry except for the local Lite opt-in
 
+### Requirement: Operators can lower native Codex automatic compaction thresholds
+
+The native Codex catalog MUST apply a configured per-model automatic compaction threshold. The threshold MUST fit the advertised context window and MUST NOT increase a positive upstream threshold. The setting MUST leave context-window metadata and request byte limits intact.
+
+#### Scenario: An image-heavy model has a lower compaction threshold
+- **GIVEN** a model advertises an 872000-token context window with no automatic compaction threshold
+- **WHEN** an operator sets its automatic compaction threshold to 350000
+- **THEN** the native catalog advertises the 350000-token threshold and the 872000-token context window
+- **AND** the OpenAI-compatible catalog retains its existing metadata
