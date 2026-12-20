@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -52,6 +53,7 @@ from app.core.clients.proxy import (
     CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE,
     CODEX_LB_REQUIRED_CAPABILITY_HEADER,
     MAX_SSE_EVENT_BYTES,
+    UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
     CodexControlRequestPrivacyPolicy,
     CodexControlResponse,
     ProxyResponseError,
@@ -103,6 +105,10 @@ from app.core.exceptions import (
     ProxyModelNotAllowed,
     ProxyRateLimitError,
     ProxyUpstreamError,
+)
+from app.core.ingress_limits import (
+    CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE,
+    CODEX_WEBSOCKET_MAX_MESSAGE_BYTES_HEADER,
 )
 from app.core.metrics.prometheus import (
     PROMETHEUS_AVAILABLE,
@@ -1315,7 +1321,19 @@ async def responses_websocket(
             return
     client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
-    await websocket.accept(headers=proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state))
+    accept_headers = proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state)
+    if _is_native_codex_request(websocket.headers) and not capability_header_values:
+        # Larger full histories can use the native HTTP path without slimming.
+        # The CLI exports the effective protocol limit, including its flag override.
+        try:
+            ws_max_size = int(os.environ.get("UVICORN_WS_MAX_SIZE", "0"))
+        except ValueError:
+            ws_max_size = 0
+        message_budget = UPSTREAM_RESPONSE_CREATE_MAX_BYTES
+        if ws_max_size > 0:
+            message_budget = min(message_budget, ws_max_size)
+        accept_headers.append((CODEX_WEBSOCKET_MAX_MESSAGE_BYTES_HEADER, str(message_budget).encode("ascii")))
+    await websocket.accept(headers=accept_headers)
     forwarded_headers = dict(websocket.headers)
     if client_turn_state is None and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
         forwarded_headers["x-codex-turn-state"] = turn_state
@@ -6648,6 +6666,18 @@ async def _stream_responses(
             await reservation_cleanup.release(action="responses startup")
         raise
     if startup_error is not None:
+        if (
+            preserve_native_failure_lifecycle
+            and isinstance(startup_error, ProxyResponseError)
+            and startup_error.status_code == 413
+        ):
+            size_error = openai_error(
+                "payload_too_large",
+                f"The upstream rejected this conversation as too large. {CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE}",
+                error_type="invalid_request_error",
+            )
+            size_error["error"]["param"] = "input"
+            startup_error = ProxyResponseError(400, size_error)
         startup_error_code = (
             _startup_error_details(startup_error)[0] if isinstance(startup_error, ProxyResponseError) else None
         )
@@ -8268,6 +8298,18 @@ async def _stream_response_error_events(
             yield line
     except ProxyResponseError as exc:
         error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
+        if preserve_native_failure_lifecycle and exc.status_code == 413:
+            # HTTP is already committed. Codex recognizes invalid_prompt as terminal in SSE.
+            yield format_sse_event(
+                response_failed_event(
+                    "invalid_prompt",
+                    f"The upstream rejected this conversation as too large. {CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE}",
+                    error_type="invalid_request_error",
+                    response_id=ensure_request_id(),
+                    error_param="input",
+                )
+            )
+            return
         # A refusal the proxy raised before any upstream frame was sent shares
         # its public code with the upstream transport failures below, but it is
         # not one: it keeps the terminal event so a native Codex client is not

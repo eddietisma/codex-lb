@@ -9,6 +9,11 @@ from __future__ import annotations
 
 from typing import Final
 
+CODEX_WEBSOCKET_MAX_MESSAGE_BYTES_HEADER: Final[bytes] = b"x-codex-websocket-max-message-bytes"
+CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE: Final[str] = (
+    "Compact the conversation or continue in a new thread with fewer images."
+)
+
 # General raw and decompressed request-body budget for every guarded HTTP path.
 MAX_DECOMPRESSED_BODY_BYTES: Final[int] = 32 * 1024 * 1024
 # Responses ingress (``/v1/responses``, ``/backend-api/codex/responses``): Codex

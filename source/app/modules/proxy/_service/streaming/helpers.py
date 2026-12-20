@@ -1085,13 +1085,15 @@ def _is_account_neutral_request_rejection(
     client looping on a rejected conversation drives its serving accounts into
     ``error_count`` backoff and starves unrelated tenants.
 
-    Keep this set narrow: membership is decided by the specific classified
-    code and message, never by a broad HTTP status alone. The model-entitlement
+    HTTP 413 is a specific rejection of the request body. Other rejections
+    require a matching code and message. The model-entitlement
     rejection is deliberately not a member -- it is handled by
     ``_is_model_scoped_rejection`` below, which likewise keeps the account's
     health untouched but still lets failover try accounts whose entitlements
     may differ.
     """
+    if http_status == 413:
+        return True
     if http_status is not None and http_status != 400:
         return False
     if is_account_neutral_safety_policy_rejection(code=code, http_status=http_status, message=message):

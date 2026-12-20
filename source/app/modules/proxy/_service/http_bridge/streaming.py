@@ -22,6 +22,7 @@ from app.core.clients.proxy import (  # noqa: F401
     _client_metadata_uses_responses_lite,
     _inline_content_images,
     _inline_input_image_urls,
+    _is_native_codex_request,
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
     is_confirmed_pre_dispatch_transport_error,
@@ -1019,16 +1020,23 @@ class _HTTPBridgeStreamingMixin:
         # This dump is shared with the bridge attempt below (``bridge_payload``);
         # the size gate itself must stay here, ahead of the bridge/WS decision.
         bridge_payload = payload.to_payload()
-        payload_size_estimate_bytes = len(
-            json.dumps(bridge_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        bridge_payload_text = json.dumps(bridge_payload, ensure_ascii=True, separators=(",", ":"))
+        payload_size_estimate_bytes = len(bridge_payload_text)
+        ws_payload_budget_bytes = _ws_transport_payload_budget_bytes()
+        # Codex tool results can embed an inline image inside a string rather
+        # than an input_image part. Preserve those bytes on the HTTP replay too.
+        oversized_native_inline_image = (
+            payload_size_estimate_bytes > ws_payload_budget_bytes
+            and _is_native_codex_request(headers)
+            and "data:image/" in bridge_payload_text
         )
+        del bridge_payload_text
         rewritten_file_account_id = await self._resolve_forwarded_file_account_for_responses(
             payload,
             headers,
             forwarded_file_owner_account_id=forwarded_file_owner_account_id,
             require_forwarded_file_owner=forwarded_request,
         )
-        ws_payload_budget_bytes = _ws_transport_payload_budget_bytes()
         if runtime_config.enabled and payload_size_estimate_bytes > ws_payload_budget_bytes:
             record_http_bridge_routing(stage="bypass", reason="payload_size")
             logger.info(
@@ -1048,9 +1056,12 @@ class _HTTPBridgeStreamingMixin:
         # input, and this runs on every request on the hot path.
         force_upstream_stream_transport = (
             "http"
-            if image_request
-            and _input_image_request_requires_http_upstream(
-                payload, payload_size_estimate_bytes=payload_size_estimate_bytes
+            if oversized_native_inline_image
+            or (
+                image_request
+                and _input_image_request_requires_http_upstream(
+                    payload, payload_size_estimate_bytes=payload_size_estimate_bytes
+                )
             )
             else None
         )

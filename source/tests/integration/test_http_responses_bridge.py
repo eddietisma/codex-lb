@@ -19015,7 +19015,7 @@ async def promotion_transport(async_client, app_instance, monkeypatch):
         return upstream
 
     async def raw(payload, *args, upstream_stream_transport_override=None, **kwargs):
-        raw_calls.append({**kwargs, "upstream_transport": upstream_stream_transport_override})
+        raw_calls.append({**kwargs, "upstream_transport": upstream_stream_transport_override, "input": payload.input})
         response = {
             "id": "resp_raw",
             "object": "response",

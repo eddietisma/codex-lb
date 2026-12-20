@@ -4476,7 +4476,7 @@ The server MUST accept client-to-proxy websocket messages on the Responses webso
 #### Scenario: Oversized response.create reaches the application-level guard
 - **WHEN** a client sends a single websocket text message larger than 16 MiB but within the configured ingress budget
 - **THEN** the server delivers the message to the application layer instead of closing the connection with `1009 message too big`
-- **AND** the application-level oversized-`response.create` handling (historical slimming, then local rejection) applies
+- **AND** the application applies the upstream send guard and any eligible continuation or slimming policy
 
 #### Scenario: Operator overrides the ingress budget
 - **WHEN** the operator starts the server with `--ws-max-size <bytes>` or sets `UVICORN_WS_MAX_SIZE=<bytes>`
@@ -4484,6 +4484,8 @@ The server MUST accept client-to-proxy websocket messages on the Responses webso
 - **AND** an invalid (non-positive or non-integer) value fails startup with a clear error
 
 ### Requirement: Oversized response.create payloads are slimmed or rejected fail-fast before upstream send
+
+Native Codex WebSocket requests with inline images follow the lossless rules in "Native Codex reconnect preserves image history". The historical slimming below applies to other requests.
 
 When the service prepares a Responses `response.create` request for the upstream websocket, it MUST measure the serialized outbound request size before sending it upstream. If the payload exceeds the upstream websocket budget, the service MUST first attempt to slim only the historical portion of `input` that precedes the most recent user turn: historical inline images MUST be replaced with textual omission notices, and oversized historical tool outputs MUST be replaced with textual omission notices that preserve the item in sequence. Historical slimming MUST cover tool-call output items of every supported type — `function_call_output`, `custom_tool_call_output`, and `apply_patch_call_output` — including inline images nested inside list- or mapping-valued `output` content parts, which MUST be replaced with the image omission notice while non-image parts, item order, `call_id`, and `status` fields are preserved. If the request still exceeds budget after slimming, the service MUST fail locally with status `400` — not `413` — carrying `error.code = "payload_too_large"`, `error.type = "invalid_request_error"`, and `error.param = "input"`, because the official Codex client treats `400` as a non-retryable invalid-request error surfaced immediately while `413` triggers five full-payload retries followed by a sticky session-wide websocket-to-HTTP transport downgrade.
 
@@ -5704,9 +5706,9 @@ HTTP requests to `/v1/responses` and `/backend-api/codex/responses`, including t
 
 The trailing-slash variants MUST be hidden aliases of the canonical HTTP handlers rather than redirects, so streamed bodies receive the same admission, authorization, and route behavior.
 
-If either representation exceeds that budget, the service MUST stop before route logic or upstream forwarding and return HTTP 413 with an OpenAI-compatible error envelope carrying `error.code = payload_too_large` and `error.type = invalid_request_error`.
+If either representation exceeds that budget, the service MUST stop before route logic or upstream forwarding and return an OpenAI-compatible error envelope carrying `error.code = payload_too_large` and `error.type = invalid_request_error`. The status MUST be HTTP 400 for native Codex clients on `/backend-api/codex/responses` and HTTP 413 for other Responses requests.
 
-This transport-ingress 413 applies before parsing and is distinct from the existing application-level oversized-`response.create` guard. A request that fits the 128 MiB transport budget but still exceeds the upstream websocket budget after historical slimming MUST retain the existing HTTP 400 `payload_too_large` behavior and `param = input`.
+The transport-ingress error applies before parsing. A request that fits the 128 MiB transport budget but still exceeds the upstream websocket budget after any permitted historical slimming MUST retain HTTP 400 `payload_too_large` and `param = input`.
 
 #### Scenario: Larger Responses request fits both ingress checks
 
@@ -5722,13 +5724,13 @@ This transport-ingress 413 applies before parsing and is distinct from the exist
 #### Scenario: Responses raw body exceeds its budget
 
 - **WHEN** a Responses HTTP request's raw body exceeds the Responses budget
-- **THEN** the service returns HTTP 413 with `error.code = payload_too_large` and `error.type = invalid_request_error`
+- **THEN** the service returns the applicable status with `error.code = payload_too_large` and `error.type = invalid_request_error`
 - **AND** the service does not invoke Responses route logic or forward the request upstream
 
 #### Scenario: Responses expanded body exceeds its budget
 
 - **WHEN** an encoded Responses HTTP request fits the raw budget but expands beyond the Responses budget
-- **THEN** the service returns HTTP 413 with `error.code = payload_too_large` and `error.type = invalid_request_error`
+- **THEN** the service returns the applicable status with `error.code = payload_too_large` and `error.type = invalid_request_error`
 - **AND** the service does not invoke Responses route logic or forward the request upstream
 
 #### Scenario: Post-slimming application rejection remains 400
@@ -11237,3 +11239,34 @@ effective.
 - **WHEN** a supported proxy route receives a GPT-6 Sol request
 - **THEN** the upstream request and accounting use `gpt-6.1-sol`
 - **AND** catalogs never publish `gpt-6-sol:gpt-6.1-sol` as a model identifier
+
+### Requirement: Native Codex advertises a WebSocket send budget
+
+The native Responses WebSocket handshake MUST advertise the smaller of the downstream protocol limit and the upstream WebSocket create budget using `x-codex-websocket-max-message-bytes`. The proxy MUST omit this hint for requests requiring a WebSocket-only capability header.
+
+#### Scenario: An image-heavy resend exceeds the advertised size
+- **WHEN** a Codex client that honors the handshake hint sends a complete history above the advertised budget
+- **THEN** the client can switch to HTTP before sending the oversized WebSocket message
+- **AND** eligible HTTP requests within local ingress limits retain their image input on the upstream HTTP transport
+
+### Requirement: Native Codex reconnect preserves image history
+
+The native Responses WebSocket MUST NOT use historical slimming on Codex requests that embed inline images, including images in tool output. It MAY send a verified continuation suffix. If the upstream rejects the anchor before response creation and the complete replay cannot fit, the proxy MUST return a terminal size error with recovery guidance.
+
+#### Scenario: Oversized fresh replay after reconnect
+- **GIVEN** a native Codex client resends an image history larger than the upstream WebSocket create budget
+- **WHEN** a verified continuation anchor can carry the history
+- **THEN** the proxy may submit the verified suffix without omitting conversation content
+- **AND** if the anchor is rejected and the full replay is too large, the client receives an invalid-request size error
+
+### Requirement: Native Codex HTTP size rejections are terminal
+
+For a native Codex HTTP Responses stream, an upstream HTTP 413 MUST be account-neutral and MUST be surfaced as a terminal invalid request with recovery guidance.
+
+#### Scenario: Upstream rejects the fallback body
+- **WHEN** the upstream responds with HTTP 413 before the downstream response is committed
+- **THEN** the native Codex client receives HTTP 400 with `error.code = payload_too_large`
+
+#### Scenario: HTTP headers were already committed
+- **WHEN** the upstream 413 reaches the proxy after the downstream response is committed
+- **THEN** the native Codex client receives a terminal `response.failed` SSE event with `error.code = invalid_prompt`

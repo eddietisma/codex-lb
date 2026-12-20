@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from unittest.mock import Mock
+import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -10,6 +11,7 @@ from app.core.clients.proxy import ProxyResponseError
 from app.db.models import ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.proxy import api as proxy_api_module
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service import observability, support
 from app.modules.proxy._service.http_bridge import helpers, streaming
@@ -171,6 +173,78 @@ async def test_oversized_image_request_still_pins_http(async_client, promotion_t
         call.kwargs["reason"] for call in routing_counter.labels.call_args_list if call.kwargs["stage"] == "bypass"
     ]
     assert bypass_reasons == ["payload_size"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_location", ["message", "tool_output"])
+async def test_native_codex_http_fallback_keeps_large_image_history(
+    async_client, promotion_transport, monkeypatch, image_location
+):
+    upstreams, raw_calls, dashboard = promotion_transport
+    dashboard.upstream_stream_transport = "websocket"
+    monkeypatch.setattr(core_proxy_module, "MAX_SSE_EVENT_BYTES", 3 * 1024 * 1024)
+    image = "data:image/png;base64," + "A" * (1024 * 1024)
+    history = _image_history(image, position=0)
+    if image_location == "tool_output":
+        history[:1] = [
+            {"type": "function_call", "name": "screenshot", "call_id": "call_reconnect", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_reconnect", "output": image},
+        ]
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.4", "input": history, "stream": True},
+        headers={"User-Agent": "codex_exec/0.179.0", "session_id": "image-reconnect"},
+    )
+
+    assert response.status_code == 200
+    assert "response.completed" in response.text
+    assert not upstreams
+    assert len(raw_calls) == 1
+    assert raw_calls[0]["upstream_transport"] == "http"
+    assert raw_calls[0]["input"] == [
+        *history[:-2],
+        {"role": "assistant", "content": [{"type": "output_text", "text": "first answer"}]},
+        history[-1],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_native_codex_http_fallback_surfaces_upstream_size_rejection(
+    async_client, app_instance, promotion_transport, monkeypatch, committed
+):
+    async def upstream_rejects_size(*args, **kwargs):
+        raise ProxyResponseError(413, {"error": {"message": "Request too large"}})
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", upstream_rejects_size)
+    record_error = AsyncMock()
+    monkeypatch.setattr(get_proxy_service_for_app(app_instance)._load_balancer, "record_error", record_error)
+    if committed:
+
+        async def commit_stream_before_upstream_reply(stream, **kwargs):
+            return stream, None
+
+        monkeypatch.setattr(proxy_api_module, "_probe_stream_startup_error", commit_stream_before_upstream_reply)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.4", "input": _image_history("data:image/png;base64,AAAA"), "stream": True},
+        headers={"User-Agent": "codex_exec/0.179.0"},
+    )
+
+    if committed:
+        assert response.status_code == 200
+        assert '"type":"response.failed"' in response.text
+        event = next(line for line in response.text.splitlines() if '"type":"response.failed"' in line)
+        error = json.loads(event.removeprefix("data: "))["response"]["error"]
+        assert error["code"] == "invalid_prompt"
+    else:
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert error["code"] == "payload_too_large"
+    assert error["param"] == "input"
+    assert "upstream" in error["message"]
+    record_error.assert_not_awaited()
 
 
 @pytest.mark.asyncio

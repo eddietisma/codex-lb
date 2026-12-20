@@ -145,6 +145,32 @@ async def test_trailing_slash_responses_route_bounds_chunked_body_without_redire
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/backend-api/codex/v1/responses/"])
+@pytest.mark.parametrize("body_kind", ["declared", "chunked", "compressed"])
+async def test_native_codex_oversized_http_fallback_is_terminal(async_client, monkeypatch, path, body_kind):
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 32)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 512)
+    headers = {"Content-Type": "application/json", "User-Agent": "codex_exec/0.179.0"}
+    body = json.dumps({"model": "gpt-5.4", "input": "A" * 1024}).encode()
+    content = body
+    if body_kind == "chunked":
+        content = _ChunkedBody(body[:256], body[256:])
+    elif body_kind == "compressed":
+        content = zstd.ZstdCompressor().compress(body)
+        assert len(content) < 512
+        headers["Content-Encoding"] = "zstd"
+
+    response = await async_client.post(path, content=content, headers=headers, follow_redirects=False)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["type"] == "invalid_request_error"
+    assert "512 bytes" in error["message"]
+    assert "Compact the conversation" in error["message"]
+
+
+@pytest.mark.asyncio
 async def test_aliased_responses_budget_preserves_real_proxy_authorization(app_instance, monkeypatch):
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 8)
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 256)

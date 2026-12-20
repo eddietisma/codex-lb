@@ -750,6 +750,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_log_id: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         upstream_payload_base: JsonObject | None = None,
+        preserve_inline_images: bool = False,
     ) -> tuple[_WebSocketRequestState, str]:
         deduped_replayed_input_count: int | None = None
         deduped_replayed_input_fingerprint: str | None = None
@@ -859,7 +860,7 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
         payload_size = len(text_data.encode("utf-8"))
         max_bytes = _upstream_response_create_max_bytes()
-        if payload_size > max_bytes:
+        if payload_size > max_bytes and not (preserve_inline_images and "data:image/" in text_data):
             slimmed_payload, slim_summary = _slim_response_create_payload_for_upstream(
                 upstream_payload,
                 max_bytes=max_bytes,

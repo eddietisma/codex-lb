@@ -4048,9 +4048,11 @@ def test_backend_responses_websocket_accepts_and_reuses_generated_turn_state(app
     assert second_payload["input"] == [second_input]
 
 
+@pytest.mark.parametrize("history", ["small", "large_supported", "large_anchor_rejected"])
 def test_backend_responses_websocket_echoed_generated_turn_state_reuses_continuity_anchor(
     app_instance,
     monkeypatch,
+    history,
 ):
     def upstream_messages(response_id: str) -> list[_FakeUpstreamMessage]:
         return [
@@ -4078,7 +4080,26 @@ def test_backend_responses_websocket_echoed_generated_turn_state_reuses_continui
         ]
 
     first_upstream = _FakeUpstreamWebSocket(upstream_messages("resp_generated_anchor"))
-    second_upstream = _FakeUpstreamWebSocket(upstream_messages("resp_generated_followup"))
+    second_messages = upstream_messages("resp_generated_followup")
+    if history == "large_anchor_rejected":
+        second_messages = [
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 400,
+                        "error": {
+                            "code": "previous_response_not_found",
+                            "type": "invalid_request_error",
+                            "param": "previous_response_id",
+                            "message": "Previous response with id 'resp_generated_anchor' not found.",
+                        },
+                    }
+                ),
+            ),
+        ]
+    second_upstream = _FakeUpstreamWebSocket(second_messages)
     upstreams = deque([first_upstream, second_upstream])
     selections: list[dict[str, object]] = []
 
@@ -4133,6 +4154,14 @@ def test_backend_responses_websocket_echoed_generated_turn_state_reuses_continui
 
     first_input = {"role": "user", "content": [{"type": "input_text", "text": "first"}]}
     second_input = {"role": "user", "content": [{"type": "input_text", "text": "second"}]}
+    client_headers = {"Authorization": "Bearer external-token"}
+    if history != "small":
+        # Each standalone turn fits. The full image replay exceeds the upstream frame budget.
+        first_input["content"].append({"type": "input_image", "image_url": "data:image/png;base64," + "A" * 900})
+        second_input["content"][0]["text"] += "X" * 640
+        monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 1400)
+        monkeypatch.setenv("UVICORN_WS_MAX_SIZE", "2048")
+        client_headers["User-Agent"] = "codex_exec/0.179.0"
     first_payload = {
         "type": "response.create",
         "model": "gpt-5.4",
@@ -4151,32 +4180,42 @@ def test_backend_responses_websocket_echoed_generated_turn_state_reuses_continui
     with TestClient(app_instance) as client:
         with client.websocket_connect(
             "/backend-api/codex/responses",
-            headers={"Authorization": "Bearer external-token"},
+            headers=client_headers,
         ) as websocket:
             raw_extra_headers = cast(list[tuple[bytes, bytes]], websocket.extra_headers)
             extra_headers = {key.decode(): value.decode() for key, value in raw_extra_headers}
             turn_state = extra_headers["x-codex-turn-state"]
+            if history == "small":
+                assert "x-codex-websocket-max-message-bytes" not in extra_headers
+            else:
+                assert extra_headers["x-codex-websocket-max-message-bytes"] == "2048"
             websocket.send_text(json.dumps(first_payload))
             assert json.loads(websocket.receive_text())["type"] == "response.created"
             assert json.loads(websocket.receive_text())["type"] == "response.completed"
 
         with client.websocket_connect(
             "/backend-api/codex/responses",
-            headers={
-                "Authorization": "Bearer external-token",
-                "x-codex-turn-state": turn_state,
-            },
+            headers={**client_headers, "x-codex-turn-state": turn_state},
         ) as websocket:
             raw_extra_headers = cast(list[tuple[bytes, bytes]], websocket.extra_headers)
             extra_headers = {key.decode(): value.decode() for key, value in raw_extra_headers}
             assert extra_headers["x-codex-turn-state"] == turn_state
             websocket.send_text(json.dumps(echoed_full_resend_payload))
-            assert json.loads(websocket.receive_text())["type"] == "response.created"
-            assert json.loads(websocket.receive_text())["type"] == "response.completed"
+            event = json.loads(websocket.receive_text())
+            if history == "large_anchor_rejected":
+                assert event["type"] == "error"
+                assert event["status"] == 400
+                assert event["error"]["code"] == "payload_too_large"
+                assert "compact the thread" in event["error"]["message"]
+            else:
+                assert event["type"] == "response.created"
+                assert json.loads(websocket.receive_text())["type"] == "response.completed"
 
     first_upstream_payload = json.loads(first_upstream.sent_text[0])
     second_upstream_payload = json.loads(second_upstream.sent_text[0])
     assert "previous_response_id" not in first_upstream_payload
+    assert first_upstream_payload["input"][0]["content"] == first_input["content"]
+    assert len(second_upstream.sent_text) == 1
     assert second_upstream_payload["previous_response_id"] == "resp_generated_anchor"
     assert second_upstream_payload["input"] == [second_input]
     selection_headers = [cast(dict[str, str], selection["headers"]) for selection in selections]

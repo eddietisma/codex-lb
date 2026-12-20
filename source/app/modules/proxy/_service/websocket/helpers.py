@@ -1672,6 +1672,15 @@ def _rewrite_websocket_continuity_corruption_event(
             surface="websocket_stream",
             upstream_error_code="previous_response_not_found",
         )
+        if request_state.fresh_upstream_request_size_error is not None and request_state.response_id is None:
+            error_payload = _wrapped_websocket_error_event(400, request_state.fresh_upstream_request_size_error)
+            error_block = format_sse_event(error_payload)
+            return (
+                parse_sse_event(error_block),
+                error_payload,
+                "error",
+                _serialize_websocket_error_event(error_payload),
+            )
     else:
         _record_continuity_fail_closed(
             surface="websocket_stream",

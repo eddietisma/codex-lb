@@ -276,6 +276,7 @@ def _response_create_text_with_size_guard(
     client_metadata: Mapping[str, JsonValue] | None,
     request_state: _WebSocketRequestState,
     transport: str,
+    preserve_inline_images: bool = False,
 ) -> str | None:
     protected_agent_control_output_occurrences = (
         _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
@@ -300,6 +301,11 @@ def _response_create_text_with_size_guard(
     payload_size = len(text_data.encode("utf-8"))
     max_bytes = _upstream_response_create_max_bytes()
     if payload_size > max_bytes:
+        if preserve_inline_images and "data:image/" in text_data:
+            request_state.fresh_upstream_request_size_error = _response_create_too_large_error_envelope(
+                payload_size, max_bytes
+            )
+            return None
         original_payload_size = payload_size
         slim_payload_for_upstream = _service_global_or(
             "_slim_response_create_payload_for_upstream",

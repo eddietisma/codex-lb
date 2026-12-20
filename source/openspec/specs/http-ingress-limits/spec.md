@@ -2,7 +2,9 @@
 
 ## Purpose
 Incremental, budget-reusing bounds on raw HTTP request ingress, including encoded bodies before and after decompression and exact route-owned multipart exceptions.
+
 ## Requirements
+
 ### Requirement: Raw HTTP request ingress is bounded incrementally
 
 The service MUST enforce the applicable request-body budget against actual raw bytes received for each guarded HTTP request. It MUST reject the request before exposing a chunk that would make the cumulative raw body exceed the budget, and it MUST NOT prebuffer the complete body solely to enforce this limit.
@@ -10,12 +12,12 @@ The service MUST enforce the applicable request-body budget against actual raw b
 #### Scenario: Declared oversized body is rejected before downstream parsing
 
 - **WHEN** a guarded HTTP request declares a valid `Content-Length` greater than its applicable budget
-- **THEN** the service returns HTTP 413 without invoking downstream request-body parsing
+- **THEN** the service returns the applicable size error without invoking downstream request-body parsing
 
 #### Scenario: Chunked body crosses the budget
 
 - **WHEN** a guarded HTTP request has no usable `Content-Length` and its received chunks cumulatively exceed the applicable budget
-- **THEN** the service returns HTTP 413
+- **THEN** the service returns the applicable size error
 - **AND** the chunk that crosses the budget is not exposed to downstream body parsing
 
 #### Scenario: Exact-boundary body is accepted by the ingress guard
@@ -79,12 +81,12 @@ For request bodies using `gzip`, `deflate`, `zstd`, `identity`, or supported sta
 #### Scenario: Encoded raw body exceeds the budget
 
 - **WHEN** a generic-guarded encoded request's raw bytes exceed the applicable budget before decompression
-- **THEN** the service returns HTTP 413 before attempting to hold an unbounded encoded body
+- **THEN** the service returns the applicable size error before attempting to hold an unbounded encoded body
 
 #### Scenario: Expanded body exceeds the budget
 
 - **WHEN** a generic-guarded encoded request is within the raw budget but expands beyond the applicable decompressed budget
-- **THEN** the service returns HTTP 413
+- **THEN** the service returns the applicable size error
 
 #### Scenario: Supported stacked encoding remains compatible
 
@@ -99,6 +101,8 @@ For request bodies using `gzip`, `deflate`, `zstd`, `identity`, or supported sta
 ### Requirement: HTTP ingress failures use the path-family error envelope
 
 Ingress failures on `/v1/*`, `/backend-api/*`, `/api/codex/*`, and `/internal/bridge/*` MUST use an OpenAI-compatible error envelope with `type = invalid_request_error`. Equivalent paths MUST be classified after the existing outer path canonicalization. Other ingress paths MUST retain the dashboard-compatible error envelope. Oversized requests MUST use `code = payload_too_large`; malformed or unsupported compression MUST use `code = invalid_request_error` on OpenAI paths and `code = invalid_request` on other paths.
+
+Size errors MUST use HTTP 413 except when a route-specific client contract specifies another status.
 
 #### Scenario: OpenAI path rejects an oversized body
 
@@ -332,3 +336,10 @@ leaves a 3.3x margin).
   integer
 - **THEN** startup fails with an error naming the flag and variable
 
+### Requirement: Terminal size rejection for native Codex HTTP
+
+The native Responses HTTP route MUST return HTTP 400 with `payload_too_large` and recovery guidance when a native Codex request exceeds its raw or decompressed limit. Other requests MUST retain their existing HTTP status and size limits.
+
+#### Scenario: HTTP fallback exceeds admission limits
+- **WHEN** a native Codex HTTP Responses request exceeds the applicable byte limit
+- **THEN** the service rejects it before route execution with HTTP 400

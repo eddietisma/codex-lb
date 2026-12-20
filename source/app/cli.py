@@ -157,6 +157,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     timeout_keep_alive = _parse_server_timeout_keep_alive(args.timeout_keep_alive)
     ws_max_size = _parse_server_ws_max_size(args.ws_max_size)
     os.environ["PORT"] = str(port)
+    os.environ["UVICORN_WS_MAX_SIZE"] = str(ws_max_size)
 
     _run_server(
         "app.main:app",

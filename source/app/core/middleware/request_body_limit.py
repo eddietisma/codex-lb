@@ -9,8 +9,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.clients.proxy import _is_native_codex_request
 from app.core.errors import SCIM_CONTENT_TYPE, dashboard_error, openai_error, scim_error
-from app.core.ingress_limits import MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_RESPONSES_BODY_BYTES
+from app.core.ingress_limits import (
+    CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE,
+    MAX_DECOMPRESSED_BODY_BYTES,
+    MAX_DECOMPRESSED_RESPONSES_BODY_BYTES,
+)
 from app.core.middleware.multipart_content_encoding import (
     is_route_owned_multipart_operation,
     multipart_content_encoding_gate_was_applied,
@@ -25,6 +30,7 @@ _RESPONSES_INGRESS_PATHS = frozenset(
         "/v1/responses",
     }
 )
+_NATIVE_RESPONSES_PATH = "/backend-api/codex/responses"
 _OPENAI_INGRESS_PATH_PREFIXES = (
     "/api/codex",
     "/backend-api",
@@ -72,6 +78,19 @@ def request_ingress_error_response(
     message: str,
 ) -> JSONResponse:
     path = get_route_path(request.scope)
+    if (
+        status_code == 413
+        and code == "payload_too_large"
+        and path.rstrip("/") == _NATIVE_RESPONSES_PATH
+        and _is_native_codex_request(request.headers)
+    ):
+        # Codex retries 413 as a stream failure, resending the identical body.
+        status_code = 400
+        limit = request_body_limit_for_path(path)
+        message = (
+            f"This conversation exceeds the CodexLB request limit of {limit} bytes. "
+            f"{CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE}"
+        )
     uses_openai_errors = _uses_openai_ingress_errors(path)
     uses_scim_errors = _uses_scim_ingress_errors(path)
     response_code = "invalid_request_error" if uses_openai_errors and code == "invalid_request" else code
