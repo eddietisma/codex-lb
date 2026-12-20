@@ -4,12 +4,13 @@ services:
       context: ./source
       dockerfile: ../Dockerfile
       args:
-        CODEX_LB_SOURCE_REVISION: 6df1b86efbd83547be3ee6a51a1385e79abdb358
-    image: codex-lb:reconnect-6df1b86e
+        CODEX_LB_SOURCE_REVISION: 855b54af948d72edd759492d7469dd41a361f260
+    image: codex-lb:early-compaction-855b54af
     container_name: codex-lb
     environment:
       CODEX_LB_DATABASE_URL: postgresql+asyncpg://codex_lb:${POSTGRES_PASSWORD}@postgres:5432/codex_lb
       CODEX_LB_DATABASE_MIGRATE_ON_STARTUP: "true"
+      CODEX_LB_MODEL_AUTO_COMPACT_TOKEN_LIMITS: '{"gpt-6.3-astra":350000}'
       #CODEX_LB_PROXY_ACCOUNT_STREAM_LIMIT: "0"
       #CODEX_LB_DISABLE_WEBSOCKETS: "true"
       #CODEX_LB_FORCE_HTTP_STREAM: "true"
