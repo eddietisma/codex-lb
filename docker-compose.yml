@@ -10,7 +10,6 @@ services:
     environment:
       CODEX_LB_DATABASE_URL: postgresql+asyncpg://codex_lb:${POSTGRES_PASSWORD}@postgres:5432/codex_lb
       CODEX_LB_DATABASE_MIGRATE_ON_STARTUP: "true"
-      CODEX_LB_MODEL_AUTO_COMPACT_TOKEN_LIMITS: '{"gpt-6.3-astra":350000}'
       #CODEX_LB_PROXY_ACCOUNT_STREAM_LIMIT: "0"
       #CODEX_LB_DISABLE_WEBSOCKETS: "true"
       #CODEX_LB_FORCE_HTTP_STREAM: "true"
