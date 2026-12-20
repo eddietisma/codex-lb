@@ -149,7 +149,8 @@ async def test_trailing_slash_responses_route_bounds_chunked_body_without_redire
 @pytest.mark.parametrize("body_kind", ["declared", "chunked", "compressed"])
 async def test_native_codex_oversized_http_fallback_is_terminal(async_client, monkeypatch, path, body_kind):
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 32)
-    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 512)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 256)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_NATIVE_RESPONSES_BODY_BYTES", 512)
     headers = {"Content-Type": "application/json", "User-Agent": "codex_exec/0.179.0"}
     body = json.dumps({"model": "gpt-5.4", "input": "A" * 1024}).encode()
     content = body
