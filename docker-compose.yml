@@ -4,8 +4,8 @@ services:
       context: ./source
       dockerfile: ../Dockerfile
       args:
-        CODEX_LB_SOURCE_REVISION: 5ab799b0699690c6c0e0ccbf4eddd0a38e0817be
-    image: codex-lb:upstream-5ab799b0
+        CODEX_LB_SOURCE_REVISION: 17f561ef1c57d035b7e7ef95e2ec11f123ccc2f5
+    image: codex-lb:plan-names-17f561ef
     container_name: codex-lb
     environment:
       CODEX_LB_DATABASE_URL: postgresql+asyncpg://codex_lb:${POSTGRES_PASSWORD}@postgres:5432/codex_lb
