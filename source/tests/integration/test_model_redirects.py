@@ -16,7 +16,7 @@ from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService
 from tests.integration.compact_test_helpers import _make_auth_json
 from tests.integration.test_http_responses_bridge import _FakeBridgeUpstreamWebSocket, _install_bridge_settings
 from tests.integration.test_proxy_websocket_responses import (
-    _FakeUpstreamWebSocket,
+    _SequencedUpstreamWebSocket,
     _websocket_response_batch,
 )
 
@@ -136,7 +136,7 @@ async def test_http_bridge_redirects_reach_upstream_frame(async_client, monkeypa
 def test_websocket_redirects_reach_upstream_frame(
     app_instance, monkeypatch, configured_redirects, requested_model, route
 ):
-    upstream = _FakeUpstreamWebSocket(_websocket_response_batch("resp_redirect"))
+    upstream = _SequencedUpstreamWebSocket([], deferred_message_batches=[_websocket_response_batch("resp_redirect")])
     selected_models = []
 
     async def create_key():

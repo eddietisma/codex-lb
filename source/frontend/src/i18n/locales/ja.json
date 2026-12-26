@@ -355,6 +355,7 @@
   "apiKeys.form.assignedModelSources": "割り当てるモデルソース",
   "apiKeys.form.currentUsage": "現在の使用量",
   "apiKeys.form.enforcedModel": "固定するモデル",
+  "apiKeys.form.enforcedModelHelp": "モデル名を指定するとすべてのリクエストに適用されます。特定のモデルだけをリダイレクトするには、正確な source:target のモデル名を使い、ルールをコンマで区切ってください。",
   "apiKeys.form.enforcedReasoning": "固定する推論レベル",
   "apiKeys.form.enforcedServiceTier": "固定するサービスティア",
   "apiKeys.form.expiry": "有効期限",
