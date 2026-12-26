@@ -566,6 +566,7 @@ from app.modules.proxy._service.support import (
     _ApiKeyReservationTouchState,  # noqa: F401
     _call_with_supported_optional_kwargs,
     _clear_websocket_request_error_overrides,  # noqa: F401
+    _completed_output_item_signature,  # noqa: F401
     _DownstreamWebSocketActivity,  # noqa: F401
     _event_type_from_payload,  # noqa: F401
     _finalize_ttft_reasoning_deltas,  # noqa: F401
@@ -577,6 +578,8 @@ from app.modules.proxy._service.support import (
     _is_ttft_event,  # noqa: F401
     _openai_error_envelope_from_response_failed_payload,  # noqa: F401
     _PreparedWebSocketRequest,  # noqa: F401
+    _record_completed_output_item_done,  # noqa: F401
+    _record_completed_output_items_from_response_payload,  # noqa: F401
     _record_response_event,  # noqa: F401
     _record_websocket_route_metadata,  # noqa: F401
     _request_log_client_fields,  # noqa: F401
@@ -589,6 +592,7 @@ from app.modules.proxy._service.support import (
     _supported_optional_kwargs,  # noqa: F401
     _TerminalStreamError,  # noqa: F401
     _TransientStreamError,  # noqa: F401
+    _trim_replayed_completed_output_prefix,  # noqa: F401
     _ttft_event_visible_at,  # noqa: F401
     _TTFTReasoningDeltaState,  # noqa: F401
     _wait_for_websocket_continuity_gap,  # noqa: F401

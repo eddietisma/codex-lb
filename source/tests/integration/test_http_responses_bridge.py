@@ -19201,3 +19201,183 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_session_anchor_trims_replayed_completed_tool_outputs_across_turns(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_session_tool_trim",
+        "http-bridge-session-tool-trim@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _ToolThenAssistantUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            turn = len(self.sent_text)
+            response_id = f"resp_tool_chain_{turn}"
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            if turn == 1:
+                items = [
+                    {"id": "rs_t1", "type": "reasoning", "summary": []},
+                    {
+                        "id": "fc_t1",
+                        "type": "function_call",
+                        "call_id": "call_chain_1",
+                        "name": "exec_command",
+                        "arguments": '{"cmd":"ls"}',
+                    },
+                ]
+            elif turn == 2:
+                items = [
+                    {
+                        "id": "msg_t2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Listed directory."}],
+                    }
+                ]
+            else:
+                items = [
+                    {
+                        "id": "msg_t3",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    }
+                ]
+            for idx, item in enumerate(items):
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.output_item.done",
+                                "response_id": response_id,
+                                "output_index": idx,
+                                "item": item,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": items,
+                                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    fake_upstream = _ToolThenAssistantUpstream()
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers, access_token, account_id_header, *, base_url=None, session=None
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    service = get_proxy_service_for_app(app_instance)
+    captured_fresh_texts: list[str | None] = []
+    original_submit = service._submit_http_bridge_request
+
+    async def capture_submit(session, *, request_state, **kwargs):
+        captured_fresh_texts.append(request_state.fresh_upstream_request_text)
+        await original_submit(session, request_state=request_state, **kwargs)
+
+    monkeypatch.setattr(service, "_submit_http_bridge_request", capture_submit)
+
+    headers = {"x-codex-session-id": "http-bridge-session-tool-trim-1"}
+    user_turn_1 = {"role": "user", "content": [{"type": "input_text", "text": "run ls"}]}
+    turn_1_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [user_turn_1], "stream": True},
+        headers=headers,
+    )
+    assert turn_1_events[-1]["response"]["id"] == "resp_tool_chain_1"
+
+    replayed_fc = {
+        "id": "fc_t1",
+        "type": "function_call",
+        "call_id": "call_chain_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"ls"}',
+    }
+    fc_output = {"type": "function_call_output", "call_id": "call_chain_1", "output": "README.md"}
+    follow_up_msg = {"role": "user", "content": [{"type": "input_text", "text": "keep going"}]}
+    turn_2_input = [user_turn_1, replayed_fc, fc_output, follow_up_msg]
+    turn_2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_2_input, "stream": True},
+        headers=headers,
+    )
+    assert turn_2_events[-1]["response"]["id"] == "resp_tool_chain_2"
+    turn_2_payload = json.loads(fake_upstream.sent_text[1])
+    assert turn_2_payload["previous_response_id"] == "resp_tool_chain_1"
+    assert turn_2_payload["input"] == [fc_output, follow_up_msg]
+    assert captured_fresh_texts[1] is not None
+    assert json.loads(captured_fresh_texts[1])["input"] == turn_2_input
+
+    replayed_msg_t2 = {
+        "id": "msg_t2",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Listed directory."}],
+    }
+    user_turn_3 = {"role": "user", "content": [{"type": "input_text", "text": "summarize"}]}
+    turn_3_input = [*turn_2_input, replayed_msg_t2, user_turn_3]
+    turn_3_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_3_input, "stream": True},
+        headers=headers,
+    )
+    assert turn_3_events[-1]["response"]["id"] == "resp_tool_chain_3"
+    turn_3_payload = json.loads(fake_upstream.sent_text[2])
+    assert turn_3_payload["previous_response_id"] == "resp_tool_chain_2"
+    assert turn_3_payload["input"] == [user_turn_3]
