@@ -8,7 +8,6 @@ from datetime import datetime
 from sqlalchemy import case, func, literal_column, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.plan_types import ACCOUNT_PLAN_ALIASES
 from app.core.usage.types import BucketConversationAggregate, BucketModelAggregate, RequestActivityAggregate
 from app.db.models import (
     Account,
@@ -177,7 +176,7 @@ class DashboardRepository:
         self, since: datetime, until: datetime, bucket_seconds: int
     ) -> list[ThroughputAggregateRow]:
         raw_plan = func.lower(func.trim(func.coalesce(RequestLog.plan_type, Account.plan_type, "unknown")))
-        plan_type = case(ACCOUNT_PLAN_ALIASES, value=raw_plan, else_=raw_plan)
+        plan_type = case({"self_serve_business_prolite": "prolite"}, value=raw_plan, else_=raw_plan)
         reasoning_effort = func.nullif(func.lower(func.trim(RequestLog.reasoning_effort)), "")
         bucket_epoch = self._logs_repo._bucket_epoch_expr(bucket_seconds)
         stmt = (

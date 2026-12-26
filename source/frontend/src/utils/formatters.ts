@@ -123,6 +123,13 @@ export type AccountAuthStatus = {
   idToken?: TokenState | null;
 };
 
+export function formatPlanType(value: string): string {
+  if (value === "pro") return "Pro 200";
+  if (value === "prolite" || value === "self_serve_business_prolite") return "Business Premium";
+  if (value === "promax") return "Pro 500";
+  return formatSlug(value);
+}
+
 export function formatSlug(value: string): string {
   if (!value) return "";
   const words = value.split("_");
