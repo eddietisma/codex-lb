@@ -31,6 +31,7 @@ from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import openai_error
 from app.core.openai.images import V1ImageUsage
+from app.core.openai.model_enforcement import unconditional_enforced_model
 from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
@@ -523,7 +524,11 @@ class _CodexControlMixin(_ContextManagementMixin):
             body_session_id=body_session_id,
         )
         # Image models are not text catalog entries. The API has already enforced the image model.
-        selection_model = api_key.enforced_model if api_key is not None and image_model is None else None
+        selection_model = (
+            unconditional_enforced_model(api_key.enforced_model)
+            if api_key is not None and image_model is None
+            else None
+        )
         routing_strategy = _routing_strategy(settings)
         account_id_value: str | None = None
         log_status = "error"

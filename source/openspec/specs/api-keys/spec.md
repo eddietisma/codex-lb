@@ -3,7 +3,9 @@
 ## Purpose
 
 Define API key lifecycle, enforcement, accounting, and dashboard management contracts for downstream clients.
+
 ## Requirements
+
 ### Requirement: API Key creation
 
 The system SHALL allow the admin to create API keys via `POST /api/api-keys` with a `name` (required), `allowedModels` (optional list), `weeklyTokenLimit` (optional integer), `expiresAt` (optional ISO 8601 datetime), `assignedAccountIds` (optional list), and `usageSections` (optional comma-separated string, defaults to `"upstream_limits,account_pool_usage"`). The system MUST generate a key in the format `sk-clb-{48 hex chars}`, store only the `sha256` hash in the database, and return the plain key exactly once in the creation response. The system MUST accept timezone-aware ISO 8601 datetimes for `expiresAt`, normalize them to UTC naive for persistence, and return the expiration as UTC in API responses.
@@ -2201,6 +2203,7 @@ rules MUST remain unchanged.
 - **GIVEN** a keyed request has no cache-write usage field
 - **WHEN** usage is finalized
 - **THEN** its recorded cost and cost-limit settlement match the previous behavior
+
 ### Requirement: Pool-relative API key limits
 
 An unfiltered 5h or 7d total-token or cost limit MAY carry a pool share. Admission and self-service usage MUST use the lesser of the fixed cap and the summed eligible budgets multiplied by the integer percentage (1–100), rounded down. Each window MUST retain its usage and reset boundary. Ordinary fixed limits MUST remain unchanged.
@@ -2228,3 +2231,36 @@ An unfiltered 5h or 7d total-token or cost limit MAY carry a pool share. Admissi
 #### Scenario: Unknown model pricing
 - **WHEN** a request names an unpriced model under a pool-relative cost limit
 - **THEN** the service MUST reject admission before forwarding
+
+### Requirement: Conditional enforced model syntax
+
+The API key `enforcedModel` field MUST accept a plain model name to force every
+request, or comma-separated exact `source:target` rules to replace only matching
+requested models. Rule separators MAY have surrounding whitespace. The system
+MUST reject empty sides, duplicate sources, chains, cycles, and mixtures of bare
+model names and rules. Each target MUST be permitted by a configured allowlist.
+
+#### Scenario: Selective model replacement
+
+- **GIVEN** `enforcedModel` is `gpt-6-sol:gpt-6.1-sol`
+- **WHEN** the key requests `gpt-6-sol`
+- **THEN** the effective model is `gpt-6.1-sol`
+- **AND** requesting another model retains that requested model
+
+#### Scenario: Existing unconditional enforcement
+
+- **GIVEN** `enforcedModel` is the plain name `gpt-6.1-sol`
+- **WHEN** the key requests any model
+- **THEN** existing unconditional enforcement remains effective
+
+### Requirement: Dashboard model policy visibility
+
+Create and edit dialogs MUST explain plain model enforcement and `source:target`
+syntax. The key list MUST show the saved enforced model policy. Editing and
+saving a conditional policy MUST preserve its rules.
+
+#### Scenario: Review and edit redirects
+
+- **WHEN** the operator views a key with saved conditional rules
+- **THEN** the list and edit dialog show those rules
+- **AND** the dialog explains how to enter several comma-separated rules

@@ -11693,7 +11693,6 @@ For accepted output-free capacity replay on a hard HTTP bridge key whose affinit
 - **WHEN** fresh hard-request selection returns a different account (for example, a soft namespaced owner is unavailable)
 - **THEN** the bridge MUST NOT require the accepting account and MUST NOT send the prior socket’s turn state in the replacement handshake
 
-
 #### Scenario: Created-only capacity and soft-key bridge replays keep excluding the failing account
 
 - **GIVEN** the same hard `session_header` bridge session whose affinity consults the raw legacy row
@@ -12631,6 +12630,7 @@ For direct Responses WebSocket requests and HTTP bridge requests using the share
 
 - **WHEN** an upstream response ends with `response.incomplete` and reason `max_output_tokens`
 - **THEN** the log remains status `error` with that reason
+
 ### Requirement: Continue eligible transcript backlog persistence
 
 Background HTTP bridge transcript persistence MUST continue processing eligible queued events after a bounded pass without waiting for new events or another flush interval. Each pass MUST give every eligible operation a bounded batch opportunity before revisiting an operation. Terminal persistence, owner fencing, queue limits, failure settlement and shutdown cancellation guarantees MUST remain unchanged.
@@ -12852,7 +12852,6 @@ Compact preparation and wire validation MUST allow up to 1 MiB of inline data UR
 - **WHEN** the remaining required compact input cannot fit the screenshot allowance
 - **THEN** the service rejects the input with `responses_compact_input_too_large`
 
-
 ### Requirement: Explicit deployment model redirects
 
 The proxy MUST accept `CODEX_LB_MODEL_REDIRECTS` as a JSON object of exact,
@@ -12894,3 +12893,20 @@ model names using shared canonicalization.
 - **THEN** access checks compare their shared target
 - **AND** an unrelated allowed model does not authorize the redirected model
 - **AND** enforced model, reasoning, and tier policies continue to apply
+
+### Requirement: Conditional API key model policies across routes
+
+HTTP Responses, WebSocket Responses, compaction, chat completions, and source
+forwarding MUST use the same conditional API key model policy. The target model
+MUST reach authorization, upstream routing and usage accounting. Unmapped models
+MUST retain existing behavior. Conditional rules MUST NOT restrict a model
+catalog to a single forced target or expose raw rule strings as model names.
+Reasoning effort, service tier and other API key restrictions MUST remain
+effective.
+
+#### Scenario: Conditional rule across request paths
+
+- **GIVEN** a key redirects `gpt-6-sol:gpt-6.1-sol`
+- **WHEN** a supported proxy route receives a GPT-6 Sol request
+- **THEN** the upstream request and accounting use `gpt-6.1-sol`
+- **AND** catalogs never publish `gpt-6-sol:gpt-6.1-sol` as a model identifier
