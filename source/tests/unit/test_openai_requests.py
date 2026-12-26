@@ -29,6 +29,7 @@ from app.core.openai.requests import (
     extract_input_image_file_references,
     hosted_computer_screenshot_count,
     hosted_computer_screenshot_note,
+    validate_compact_input_wire_budget,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
 from app.core.types import JsonValue
@@ -2140,7 +2141,7 @@ def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
                 "call_id": "call-computer",
                 "output": {
                     "type": "computer_screenshot",
-                    "image_url": "data:image/png;base64," + "A" * 500_000,
+                    "image_url": "data:image/png;base64," + "A" * (1024 * 1024),
                 },
             },
         ],
@@ -3888,3 +3889,52 @@ def test_to_payload_normalizes_persistent_configuration_update_on_outbound_copy(
     }
     assert compact_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
     assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "
+
+
+@pytest.mark.parametrize("image_size", [500_000, 1024 * 1024])
+def test_compact_trimming_preserves_only_bounded_hosted_computer_screenshots(image_size):
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            {
+                "type": "computer_call",
+                "call_id": "call-computer",
+                "action": {"type": "screenshot"},
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call-computer",
+                "output": {
+                    "type": "computer_screenshot",
+                    "image_url": "data:image/png;base64," + "A" * image_size,
+                },
+            },
+        ],
+    }
+
+    request = ResponsesCompactRequest.model_validate(payload)
+    if image_size == 500_000:
+        prepared = request.to_payload()
+        assert prepared["input"] == payload["input"]
+        validate_compact_input_wire_budget(prepared)
+    else:
+        with pytest.raises(ClientPayloadError) as raised:
+            request.to_payload()
+        assert raised.value.code == "responses_compact_input_too_large"
+        assert raised.value.param == "input"
+
+
+def test_compact_final_wire_budget_limits_combined_hosted_screenshot_bytes_and_text():
+    screenshot: JsonValue = {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 600_000},
+    }
+    second_screenshot = {**cast(dict[str, JsonValue], screenshot), "call_id": "call-second-screenshot"}
+    long_text: JsonValue = {"role": "user", "content": "A" * 400_000}
+
+    for input_items in ([screenshot, second_screenshot], [screenshot, long_text]):
+        with pytest.raises(ClientPayloadError) as raised:
+            validate_compact_input_wire_budget({"input": input_items})
+        assert raised.value.code == "responses_compact_input_too_large"
