@@ -1240,6 +1240,8 @@ def _is_account_neutral_request_rejection(
     health untouched but still lets failover try accounts whose entitlements
     may differ.
     """
+    if http_status == 413:
+        return True
     if http_status is not None and http_status != 400:
         return False
     if is_account_neutral_safety_policy_rejection(code=code, http_status=http_status, message=message):

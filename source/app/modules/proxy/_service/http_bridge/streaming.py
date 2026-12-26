@@ -23,6 +23,7 @@ from app.core.clients.proxy import (  # noqa: F401
     _client_metadata_uses_responses_lite,
     _inline_content_images,
     _inline_input_image_urls,
+    _is_native_codex_request,
     _response_create_too_large_error_envelope,
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
@@ -1351,16 +1352,22 @@ class _HTTPBridgeStreamingMixin:
         # This dump is shared with the bridge attempt below (``bridge_payload``);
         # the size gate itself must stay here, ahead of the bridge/WS decision.
         bridge_payload = payload.to_payload()
-        payload_size_estimate_bytes = len(
-            json.dumps(bridge_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        bridge_payload_text = json.dumps(bridge_payload, ensure_ascii=True, separators=(",", ":"))
+        payload_size_estimate_bytes = len(bridge_payload_text)
+        ws_payload_budget_bytes = _ws_transport_payload_budget_bytes()
+        oversized_native_inline_image = (
+            codex_session_affinity
+            and payload_size_estimate_bytes > ws_payload_budget_bytes
+            and _is_native_codex_request(headers)
+            and "data:image/" in bridge_payload_text
         )
+        del bridge_payload_text
         rewritten_file_account_id = await self._resolve_forwarded_file_account_for_responses(
             payload,
             headers,
             forwarded_file_owner_account_id=forwarded_file_owner_account_id,
             require_forwarded_file_owner=forwarded_request,
         )
-        ws_payload_budget_bytes = _ws_transport_payload_budget_bytes()
         image_request = _responses_request_contains_input_image(payload)
         image_generation_request = _responses_request_uses_image_generation(payload)
         # Inline-image bridge contract (default ON; see the
@@ -1388,6 +1395,7 @@ class _HTTPBridgeStreamingMixin:
             and not image_generation_request
             and runtime_config.enabled
             and runtime_config.inline_images_enabled
+            and not oversized_native_inline_image
             else _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0)
         )
         inline_image_request_admitted = inline_image_admission.verdict == _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED
@@ -1424,10 +1432,13 @@ class _HTTPBridgeStreamingMixin:
         # apply to an admitted request (every part is inline by admission).
         force_upstream_stream_transport = (
             "http"
-            if image_request
-            and not inline_image_shape_supported
-            and _input_image_request_requires_http_upstream(
-                payload, payload_size_estimate_bytes=payload_size_estimate_bytes
+            if oversized_native_inline_image
+            or (
+                image_request
+                and not inline_image_shape_supported
+                and _input_image_request_requires_http_upstream(
+                    payload, payload_size_estimate_bytes=payload_size_estimate_bytes
+                )
             )
             else None
         )

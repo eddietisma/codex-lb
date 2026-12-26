@@ -179,7 +179,9 @@ def classify_upstream_failure(
     phase: FailurePhase,
 ) -> ClassifiedFailure:
     failure_class: FailureClass
-    if error_code == "deactivated_workspace":
+    if http_status == 413:
+        failure_class = "non_retryable"
+    elif error_code == "deactivated_workspace":
         failure_class = "account_unavailable"
     elif error_code in _RATE_LIMIT_CODES:
         failure_class = "rate_limit"

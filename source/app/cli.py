@@ -188,6 +188,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     timeout_keep_alive = _parse_server_timeout_keep_alive(args.timeout_keep_alive)
     ws_max_size = _parse_server_ws_max_size(args.ws_max_size)
     os.environ["PORT"] = str(port)
+    os.environ["UVICORN_WS_MAX_SIZE"] = str(ws_max_size)
     try:
         # Creates the --log-file parent directory; fail with a message, not a traceback.
         log_config = _build_log_config(args.log_level, args.log_file)
