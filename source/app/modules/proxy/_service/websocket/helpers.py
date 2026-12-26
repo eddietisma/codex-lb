@@ -631,6 +631,7 @@ def _install_fresh_replay_body(
     ``previous_response_id``): the fresh body is still what goes upstream,
     but it stays with the owner the anchored body was bound to.
     """
+    previous_response_id = request_state.previous_response_id
     preserve_original_client_history_identity = request_state.fresh_upstream_request_preserves_client_history
     replay_required_account_id = request_state.replay_required_account_id or request_state.preferred_account_id
     turn_state_owner_account_id = (
@@ -651,6 +652,21 @@ def _install_fresh_replay_body(
     if not (preserve_original_client_history_identity or preserve_client_prefix):
         _refresh_websocket_request_input_fingerprint_from_text(request_state)
     request_state.input_covers_anchor_context = _websocket_request_text_covers_anchor_context(fresh_request_text)
+    if previous_response_id is not None:
+        _facade().logger.warning(
+            "websocket_full_history_replay stage=prepared request_id=%s conversation_id=%s session_id=%s "
+            "previous_response_id=%s previous_owner=%s input_items=%s replay_count=%s account_neutral=%s "
+            "release_owner_pin=%s",
+            request_state.request_log_id or request_state.request_id,
+            _facade()._hash_identifier_or_none(request_state.conversation_id),
+            _facade()._hash_identifier_or_none(request_state.session_id),
+            _facade()._hash_identifier_or_none(previous_response_id),
+            _facade()._hash_identifier_or_none(replay_required_account_id),
+            request_state.input_item_count,
+            request_state.replay_count,
+            account_neutral,
+            release_owner_pin,
+        )
     return fresh_request_text
 
 
