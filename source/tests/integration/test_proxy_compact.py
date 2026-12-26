@@ -874,7 +874,8 @@ async def test_proxy_compact_hides_upstream_quota_for_api_key_clients_when_setti
 
 
 @pytest.mark.asyncio
-async def test_proxy_compact_success_preserves_compaction_payload(async_client, monkeypatch):
+@pytest.mark.parametrize("include_hosted_screenshot", [False, True])
+async def test_proxy_compact_success_preserves_compaction_payload(async_client, monkeypatch, include_hosted_screenshot):
     email = "compact-pass-through@example.com"
     raw_account_id = "acc_compact_pass_through"
     auth_json = _make_auth_json(raw_account_id, email)
@@ -891,7 +892,17 @@ async def test_proxy_compact_success_preserves_compaction_payload(async_client, 
 
     monkeypatch.setattr(proxy_client_module, "lease_http_session", lease_session)
 
-    payload = {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    input_items = []
+    if include_hosted_screenshot:
+        input_items = [
+            {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+            {
+                "type": "computer_call_output",
+                "call_id": "call-screenshot",
+                "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 500_000},
+            },
+        ]
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": input_items}
     response = await async_client.post("/backend-api/codex/responses/compact", json=payload)
 
     assert response.status_code == 200
@@ -907,6 +918,7 @@ async def test_proxy_compact_success_preserves_compaction_payload(async_client, 
     ]
     assert _session_call_url(session).endswith("/codex/responses")
     call_json = _session_call_json(session)
+    assert call_json["input"] == [*input_items, {"type": "compaction_trigger"}]
     assert call_json["stream"] is True
     assert call_json["store"] is False
     call_headers = cast(dict[str, str], session.calls[0]["headers"])

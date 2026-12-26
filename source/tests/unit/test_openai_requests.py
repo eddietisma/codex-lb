@@ -30,6 +30,7 @@ from app.core.openai.requests import (
     _trim_compact_input_for_upstream,
     extract_input_file_ids,
     extract_input_image_file_references,
+    validate_compact_input_wire_budget,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
 from app.core.types import JsonValue
@@ -1925,7 +1926,8 @@ def test_compact_trimming_keeps_accepted_file_reference_while_eliding_inline_ima
     assert "data:image/png;base64" not in json.dumps(dumped_input)
 
 
-def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
+@pytest.mark.parametrize("image_size", [500_000, 1024 * 1024])
+def test_compact_trimming_preserves_only_bounded_hosted_computer_screenshots(image_size):
     payload = {
         "model": "gpt-5.6-sol",
         "instructions": "",
@@ -1940,17 +1942,37 @@ def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
                 "call_id": "call-computer",
                 "output": {
                     "type": "computer_screenshot",
-                    "image_url": "data:image/png;base64," + "A" * 500_000,
+                    "image_url": "data:image/png;base64," + "A" * image_size,
                 },
             },
         ],
     }
 
-    with pytest.raises(ClientPayloadError) as raised:
-        ResponsesCompactRequest.model_validate(payload).to_payload()
+    request = ResponsesCompactRequest.model_validate(payload)
+    if image_size == 500_000:
+        prepared = request.to_payload()
+        assert prepared["input"] == payload["input"]
+        validate_compact_input_wire_budget(prepared)
+    else:
+        with pytest.raises(ClientPayloadError) as raised:
+            request.to_payload()
+        assert raised.value.code == "responses_compact_input_too_large"
+        assert raised.value.param == "input"
 
-    assert raised.value.code == "responses_compact_input_too_large"
-    assert raised.value.param == "input"
+
+def test_compact_final_wire_budget_limits_combined_hosted_screenshot_bytes_and_text():
+    screenshot: JsonValue = {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 600_000},
+    }
+    second_screenshot = {**cast(dict[str, JsonValue], screenshot), "call_id": "call-second-screenshot"}
+    long_text: JsonValue = {"role": "user", "content": "A" * 400_000}
+
+    for input_items in ([screenshot, second_screenshot], [screenshot, long_text]):
+        with pytest.raises(ClientPayloadError) as raised:
+            validate_compact_input_wire_budget({"input": input_items})
+        assert raised.value.code == "responses_compact_input_too_large"
 
 
 def test_compact_trimming_elides_data_url_inside_string_tool_output():

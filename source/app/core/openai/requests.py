@@ -912,6 +912,7 @@ def strip_replayed_tool_call_namespaces_from_payload(payload: MutableJsonObject)
 
 _POISONED_LOCAL_COMPACT_FALLBACK_TEXT = "Local compact fallback preserved the latest encrypted reasoning state."
 _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS = 100_000
+_MAX_COMPACT_HOSTED_SCREENSHOT_BYTES = 1024 * 1024
 _COMPACT_UPSTREAM_HEAD_ESTIMATED_TOKENS = 12_000
 _ESTIMATED_CHARS_PER_TOKEN = 4
 _COMPACT_OMITTED_INLINE_IMAGE_TEXT = (
@@ -1061,12 +1062,36 @@ def _normalize_compaction_trigger_singleton(payload: MutableJsonObject) -> None:
     cast(list[JsonValue], payload["input"]).append({"type": "compaction_trigger"})
 
 
+def _compact_input_fits_wire_budget(input_items: list[JsonValue]) -> bool:
+    estimated_tokens = _estimated_json_tokens(input_items)
+    if estimated_tokens <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS:
+        return True
+
+    screenshot_bytes = 0
+    for item in input_items:
+        if not is_json_mapping(item) or item.get("type") != "computer_call_output":
+            continue
+        output = item.get("output")
+        if not is_json_mapping(output) or output.get("type") != "computer_screenshot":
+            continue
+        image_url = output.get("image_url")
+        if (
+            isinstance(image_url, str)
+            and image_url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"))
+            and image_url.isascii()
+        ):
+            screenshot_bytes += len(image_url)
+            if screenshot_bytes > _MAX_COMPACT_HOSTED_SCREENSHOT_BYTES:
+                return False
+    # The standard estimate still counts all JSON escaping and metadata.
+    return estimated_tokens - screenshot_bytes // _ESTIMATED_CHARS_PER_TOKEN <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS
+
+
 def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
     input_value = payload.get("input")
     if not is_json_list(input_value):
         return
-    total_tokens = _estimated_json_tokens(input_value)
-    if total_tokens <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS:
+    if _compact_input_fits_wire_budget(input_value):
         return
 
     has_continuity_anchor = _compact_has_continuity_anchor(payload)
@@ -1085,7 +1110,7 @@ def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
         has_continuity_anchor=has_continuity_anchor,
     )
     required_input = _compact_trimmed_input_with_markers(input_value, token_counts, required_indices)
-    if _estimated_json_tokens(required_input) <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS:
+    if _compact_input_fits_wire_budget(required_input):
         payload["input"] = required_input
         return
     rewritten_input, images_elided = _compact_elide_required_tool_output_images(
@@ -1095,7 +1120,7 @@ def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
     if images_elided:
         input_value = rewritten_input
         payload["input"] = input_value
-        if _estimated_json_tokens(input_value) <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS:
+        if _compact_input_fits_wire_budget(input_value):
             return
         losslessly_trimmed_input = _compact_losslessly_trim_input(
             input_value,
@@ -1590,7 +1615,7 @@ def validate_compact_input_wire_budget(payload: Mapping[str, JsonValue]) -> None
     input_value = payload.get("input")
     if not is_json_list(input_value):
         return
-    if _estimated_json_tokens(input_value) <= _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS:
+    if _compact_input_fits_wire_budget(input_value):
         return
     raise ClientPayloadError(
         "Compact input exceeds the upstream size limit after preparing the final wire payload.",
