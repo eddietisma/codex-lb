@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 FROM ghcr.io/astral-sh/uv:0.12.19 AS uv-bin
 
-FROM rust:1.96.0-slim-bookworm AS native-egress-build
+FROM rust:1.100.1-slim-trixie AS native-egress-build
 
 WORKDIR /src
 
@@ -45,7 +45,7 @@ FROM python:3.14-slim AS runtime
 
 ARG CODEX_LB_SOURCE_REVISION
 LABEL org.opencontainers.image.revision="$CODEX_LB_SOURCE_REVISION" \
-    local.codex-lb.base-revision="f8ffbac2099a113fba54dfd8d77774f5bca80ffa" \
+    local.codex-lb.base-revision="42fec2a294d12088ec22a20ed4b8f00ea21e5a06" \
     local.codex-lb.hotfix-issues="2511,2538,2563,2574"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
