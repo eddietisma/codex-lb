@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AccountList } from "@/features/accounts/components/account-list";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+import { createAccountSummary } from "@/test/mocks/factories";
 
 describe("AccountList", () => {
   beforeEach(() => {
@@ -62,6 +63,44 @@ describe("AccountList", () => {
 
     await user.click(screen.getByText("secondary@example.com"));
     expect(onSelect).toHaveBeenCalledWith("acc-2");
+  });
+
+  it("searches local plan names and groups both Business Premium identifiers", async () => {
+    const user = userEvent.setup();
+    const accounts = ["pro", "promax", "prolite", "self_serve_business_prolite"].map((planType, index) =>
+      createAccountSummary({
+        accountId: `account-${index}`,
+        displayName: `Account ${index}`,
+        email: `account-${index}@example.com`,
+        planType,
+      }),
+    );
+    render(
+      <AccountList
+        accounts={accounts}
+        selectedAccountId={null}
+        onSelect={vi.fn()}
+        onOpenImport={vi.fn()}
+        onOpenOauth={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Pro 200 \|/)).toBeInTheDocument();
+    expect(screen.getByText(/Pro 500 \|/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Business Premium \|/)).toHaveLength(2);
+    const search = screen.getByPlaceholderText("Search accounts...");
+    await user.type(search, "pro 500");
+    expect(screen.getByText("Account 1")).toBeInTheDocument();
+    expect(screen.queryByText("Account 0")).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "Business Premium" }));
+    expect(screen.getByText("Account 2")).toBeInTheDocument();
+    expect(screen.getByText("Account 3")).toBeInTheDocument();
+    expect(screen.queryByText("Account 1")).not.toBeInTheDocument();
+    await user.type(search, "self_serve");
+    expect(screen.queryByText("Account 2")).not.toBeInTheDocument();
+    expect(screen.getByText("Account 3")).toBeInTheDocument();
   });
 
   it("sorts accounts by the rows actually rendered", () => {
@@ -660,31 +699,11 @@ describe("AccountList", () => {
       />,
     );
 
-    expect(
-      screen.queryByText(
-        (_content, el) =>
-          el?.tagName === "P" &&
-          !!el.textContent?.match(
-            /dup@example\.com .* ID d48f0bfc\.\.\.12b5d5/,
-          ),
-      ),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByText(
-        (_content, el) =>
-          el?.tagName === "P" &&
-          !!el.textContent?.match(
-            /dup@example\.com .* ID 7f9de2ad\.\.\.a95cee/,
-          ),
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText(
-        (_content, el) =>
-          el?.tagName === "P" &&
-          !!el.textContent?.match(/unique@example\.com \| ID/),
-      ),
-    ).not.toBeInTheDocument();
+    const duplicate = screen.getByRole("button", { name: /Same email, duplicate slot/ });
+    expect(duplicate).toHaveTextContent("dup@example.com");
+    expect(duplicate).toHaveTextContent("ID 7f9de2ad...a95cee");
+    expect(screen.getByRole("button", { name: /Same email, different workspace/ })).not.toHaveTextContent("ID ");
+    expect(screen.getByRole("button", { name: /unique@example.com/ })).not.toHaveTextContent("ID ");
   });
   describe("redeem all reset credits action", () => {
     const accounts = [

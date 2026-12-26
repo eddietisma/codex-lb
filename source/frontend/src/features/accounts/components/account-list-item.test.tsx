@@ -242,9 +242,8 @@ describe("AccountListItem", () => {
     render(<AccountListItem account={account} selected={false} onSelect={vi.fn()} />);
 
     expect(screen.getByText("Work seat")).toBeInTheDocument();
-    expect(
-      screen.getByText((_, element) => element?.textContent === "work@example.com | Team | Design Workspace | Member"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("work@example.com")).toBeInTheDocument();
+    expect(screen.getByText("Team | Design Workspace | Member")).toBeInTheDocument();
   });
 
   it("uses ChatGPT account id before workspace metadata or unknown fallback", () => {

@@ -24,6 +24,7 @@ import {
   formatPercentNullable,
   formatQuotaResetLabel,
   formatSingleUnitRemaining,
+  formatPlanType,
   formatSlug,
 } from "@/utils/formatters";
 import { quotaBreakdown } from "@/utils/quota";
@@ -110,7 +111,7 @@ export function AccountCard({ account, showAccountId = false, readOnly = false, 
 
   const title = account.displayName || account.email;
   const compactId = formatCompactAccountId(account.accountId);
-  const planLabel = formatSlug(account.planType);
+  const planLabel = formatPlanType(account.planType);
   const emailSubtitle =
     account.displayName && account.displayName !== account.email
       ? account.email

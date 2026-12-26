@@ -25,6 +25,7 @@ import type {
   AccountSummary,
 } from "@/features/accounts/schemas";
 import { usePrivacyStore } from "@/hooks/use-privacy";
+import { formatPlanType } from "@/utils/formatters";
 
 type ExportAccountBundleDialogProps = {
   open: boolean;
@@ -293,7 +294,7 @@ export function ImportAccountBundleDialog({ open, onOpenChange, onCommitted }: I
               {preflight.accounts.map((account) => (
                 <div key={account.index} className="rounded-md border p-2 text-sm">
                   <div className="flex justify-between gap-3"><span>{account.maskedIdentity}</span><span className="text-xs text-muted-foreground">{t(`accounts.bundle.state.${account.state}`)}</span></div>
-                  <p className="mt-1 text-xs text-muted-foreground">{account.metadata.alias ?? account.metadata.planType} · {account.metadata.routingPolicy}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">{account.metadata.alias ?? formatPlanType(account.metadata.planType)} · {account.metadata.routingPolicy}</p>
                 </div>
               ))}
             </div>

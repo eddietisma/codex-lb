@@ -3,7 +3,9 @@
 ## Purpose
 
 Define dashboard surface contracts so settings, account management, and operational views stay coherent across the SPA.
+
 ## Requirements
+
 ### Requirement: Settings page
 
 The Settings page SHALL include sections for: routing settings (sticky threads,
@@ -4373,3 +4375,19 @@ Missing or deleting accounts MUST return not found.
 - **WHEN** an operator opens the account's routing observation
 - **THEN** the current replica's deadline and recent error count are visible
 - **AND** the read does not change that account's next selection or health
+
+### Requirement: Local account plan names
+
+The dashboard MUST display `pro` as Pro 200, `promax` as Pro 500 and both `prolite` and `self_serve_business_prolite` as Business Premium. Display, search and sorting MUST use these names while API requests retain the stored identifiers.
+
+#### Scenario: Business Premium accounts have different identifiers
+
+- **WHEN** the account list contains both Business Premium identifiers
+- **THEN** the plan filter offers Business Premium once and selecting it shows both groups
+- **AND** account search accepts the displayed name and original plan identifiers
+
+#### Scenario: A plan appears across dashboard views
+
+- **WHEN** an account, account selection, import preview, request or chart shows its plan
+- **THEN** the view shows the corresponding local name
+- **AND** other plans use the existing default formatting

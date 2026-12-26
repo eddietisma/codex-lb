@@ -25,6 +25,7 @@ import {
   formatPercentNullable,
   formatQuotaResetLabel,
   formatSingleUnitRemaining,
+  formatPlanType,
   formatSlug,
 } from "@/utils/formatters";
 
@@ -183,7 +184,7 @@ function compareAccountsBySort(a: AccountSummary, b: AccountSummary, sort: Accou
       );
       break;
     case "plan":
-      result = compareText(formatSlug(a.planType), formatSlug(b.planType));
+      result = compareText(formatPlanType(a.planType), formatPlanType(b.planType));
       break;
     case "quota":
       result = compareNullableNumber(accountQuotaSortValue(a), accountQuotaSortValue(b), sort.direction);
@@ -418,7 +419,7 @@ export function AccountList({
                       </span>
                     </button>
                     <StatusBadge status={normalizeStatus(account.status)} />
-                    <span className="truncate text-muted-foreground">{formatSlug(account.planType)}</span>
+                    <span className="text-muted-foreground">{formatPlanType(account.planType)}</span>
                     <AccountQuotaCells account={account} compact />
                   </div>
                 ))}
@@ -505,7 +506,7 @@ export function AccountList({
 	                </p>
               </div>
               <StatusBadge status={displayStatus} />
-              <span className="text-xs text-muted-foreground">{formatSlug(account.planType)}</span>
+              <span className="text-xs text-muted-foreground">{formatPlanType(account.planType)}</span>
               <AccountQuotaCells account={account} />
 	              <span className="font-medium tabular-nums">
 	                {formatCreditValue(accountSubscriptionCredits(account))}

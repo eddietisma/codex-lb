@@ -27,7 +27,7 @@ import {
   type AccountDisplayStatus,
 } from "@/utils/account-status";
 import { cn } from "@/lib/utils";
-import { formatSlug } from "@/utils/formatters";
+import { formatPlanType } from "@/utils/formatters";
 
 const ALL_PLANS = "all";
 
@@ -87,7 +87,7 @@ export function AccountList({
   const activeSortMode = sortMode ?? DEFAULT_ACCOUNT_SORT_MODE;
 
   const plans = useMemo(
-    () => [...new Set(accounts.map((account) => account.planType).filter(Boolean))].sort(),
+    () => [...new Set(accounts.map((account) => formatPlanType(account.planType)).filter(Boolean))].sort(),
     [accounts],
   );
   const selectedPlan = plans.find((plan) => `plan:${plan}` === planFilter);
@@ -95,7 +95,8 @@ export function AccountList({
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return sortAccountsForDisplay(accounts, quotaDisplay, activeSortMode).filter((account) => {
-      if (selectedPlan && account.planType !== selectedPlan) {
+      const planLabel = formatPlanType(account.planType);
+      if (selectedPlan && planLabel !== selectedPlan) {
         return false;
       }
       if (
@@ -112,7 +113,8 @@ export function AccountList({
         (account.alias?.toLowerCase().includes(needle) ?? false) ||
         account.displayName.toLowerCase().includes(needle) ||
         account.accountId.toLowerCase().includes(needle) ||
-        account.planType.toLowerCase().includes(needle)
+        account.planType.toLowerCase().includes(needle) ||
+        planLabel.toLowerCase().includes(needle)
       );
     });
   }, [accounts, quotaDisplay, search, statusFilter, activeSortMode, selectedPlan]);
@@ -136,7 +138,7 @@ export function AccountList({
           <SelectContent>
             <SelectItem value={ALL_PLANS}>{t("accounts.list.allPlans")}</SelectItem>
             {plans.map((plan) => (
-              <SelectItem key={plan} value={`plan:${plan}`}>{formatSlug(plan)}</SelectItem>
+              <SelectItem key={plan} value={`plan:${plan}`}>{plan}</SelectItem>
             ))}
           </SelectContent>
         </Select>

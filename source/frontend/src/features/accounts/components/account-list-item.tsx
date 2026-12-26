@@ -23,6 +23,7 @@ import {
   formatDateTimeInline,
   formatPercentNullable,
   formatQuotaResetLabel,
+  formatPlanType,
   formatSlug,
 } from "@/utils/formatters";
 
@@ -55,7 +56,7 @@ export function AccountListItem({
     : null;
   const workspaceLabel = account.chatgptAccountId || account.workspaceLabel || account.workspaceId || t("accounts.detail.unknownWorkspace");
   const seatLabel = account.seatType ? ` | ${formatSlug(account.seatType)}` : "";
-  const slotSubtitle = `${formatSlug(account.planType)} | ${workspaceLabel}${seatLabel}`;
+  const slotSubtitle = `${formatPlanType(account.planType)} | ${workspaceLabel}${seatLabel}`;
   const idSuffix = showAccountId ? ` | ID ${formatCompactAccountId(account.accountId)}` : "";
   const primaryState = useSmoothPercent(account.usage?.primaryRemainingPercent ?? null);
   const secondaryState = useSmoothPercent(account.usage?.secondaryRemainingPercent ?? null);
@@ -125,8 +126,13 @@ export function AccountListItem({
               title
             )}
           </p>
+          {emailSubtitle ? (
+            <p className="truncate text-[10px] leading-tight text-muted-foreground">
+              <span className={blurred ? "privacy-blur" : undefined}>{emailSubtitle}</span>
+            </p>
+          ) : null}
           <p className="truncate text-[10px] leading-tight text-muted-foreground" title={showAccountId ? t("accounts.detail.accountIdTitle", { accountId: account.accountId }) : undefined}>
-            {emailSubtitle ? <><span className={blurred ? "privacy-blur" : undefined}>{emailSubtitle}</span> | {slotSubtitle}{idSuffix}</> : <>{slotSubtitle}{idSuffix}</>}
+            {slotSubtitle}{idSuffix}
           </p>
         </div>
         {showRoutingPolicy ? (

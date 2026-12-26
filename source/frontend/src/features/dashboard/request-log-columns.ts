@@ -31,7 +31,7 @@ export type RequestLogColumnWidths = Partial<Record<RequestLogColumnId, number>>
 export const REQUEST_LOG_COLUMN_DEFAULT_WIDTHS: Record<RequestLogColumnId, number> = {
   time: 112,
   account: 160,
-  plan: 96,
+  plan: 152,
   apiKey: 144,
   model: 180,
   transport: 128,
