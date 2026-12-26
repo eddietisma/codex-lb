@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { ReadSnapshotStatus } from "@/components/read-snapshot-status";
 import { isSnapshotWarming } from "@/schemas/read-snapshot";
 import { Trans, useTranslation } from "react-i18next";
@@ -34,6 +34,7 @@ import { RequestFilters } from "@/features/dashboard/components/filters/request-
 import { RecentRequestsTable } from "@/features/dashboard/components/recent-requests-table";
 import { RequestActivityHeatmap } from "@/features/dashboard/components/request-activity-heatmap";
 import { StatsGrid } from "@/features/dashboard/components/stats-grid";
+import { ThroughputChartSkeleton } from "@/features/dashboard/components/throughput-chart-skeleton";
 import { UsageDonuts } from "@/features/dashboard/components/usage-donuts";
 import { WeeklyCreditsPaceCard } from "@/features/dashboard/components/weekly-credits-pace-card";
 import { useAuthStore, usePermission } from "@/features/auth/hooks/use-auth";
@@ -71,6 +72,7 @@ import {
 } from "@/features/dashboard/components/request-activity-heatmap-utils";
 
 const MODEL_OPTION_DELIMITER = ":::";
+const ThroughputChart = lazy(() => import("./throughput-chart").then((module) => ({ default: module.ThroughputChart })));
 
 type RetainedDashboardLoadError = {
   timeframe: OverviewTimeframe;
@@ -558,6 +560,13 @@ export function DashboardPage() {
           {!fullscreenAccounts ? (
             <>
               <StatsGrid stats={view.stats} />
+
+              <Suspense fallback={<ThroughputChartSkeleton />}>
+                <ThroughputChart
+                  data={overview?.throughput ?? []}
+                  buckets={overview?.trends.requests.map((point) => point.t) ?? []}
+                />
+              </Suspense>
 
               {view.weeklyCreditPace || dashboardDisplayMode === "requestHeatmap" ? (
                 <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
