@@ -7,14 +7,15 @@ from typing import Protocol
 
 import zstandard as zstd
 from fastapi import FastAPI
-from starlette._utils import get_route_path
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.middleware.request_body_limit import (
     REQUEST_BODY_TOO_LARGE_MESSAGE,
-    request_body_limit_for_path,
+    LargeNativeResponsesBodyBusy,
+    large_native_responses_body_admission,
+    request_body_limit_for_scope,
     request_ingress_error_response,
 )
 
@@ -100,6 +101,17 @@ def _decompress_body(data: bytes, encodings: list[str], max_size: int) -> bytes:
     return result
 
 
+def _decompress_request_body(data: bytes, encodings: list[str], scope: Scope) -> bytes:
+    max_size = request_body_limit_for_scope(scope)
+    large_body = large_native_responses_body_admission(scope)
+    if large_body is not None and not large_body.acquired:
+        try:
+            return _decompress_body(data, encodings, large_body.base_limit)
+        except _DecompressedBodyTooLarge:
+            large_body.require(max_size)
+    return _decompress_body(data, encodings, max_size)
+
+
 def _rewrite_scope_headers_for_body(scope: Scope, body_length: int) -> None:
     """Drop content-encoding/content-length and declare the decompressed length."""
     headers: list[tuple[bytes, bytes]] = []
@@ -160,10 +172,11 @@ class RequestDecompressionMiddleware:
             await self.app(scope, receive, send)
             return
 
-        max_size = request_body_limit_for_path(get_route_path(scope))
         body = await _drain_request_body(receive)
         try:
-            decompressed = _decompress_body(body, encodings, max_size)
+            decompressed = _decompress_request_body(body, encodings, scope)
+        except LargeNativeResponsesBodyBusy:
+            raise
         except _DecompressedBodyTooLarge:
             response = request_ingress_error_response(
                 Request(scope),
