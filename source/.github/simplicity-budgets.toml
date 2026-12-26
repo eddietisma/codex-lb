@@ -73,7 +73,8 @@ max_items = 5
 # follow-up to add-http-bridge-transcript-core. Transcripts retain
 # sensitive prompt/output content, so persisting them cannot be a default;
 # see the wire-http-bridge-transcript-capture openspec change).
-max = 99
+# 99 -> 100: retain the deployment's exact model redirect setting.
+max = 100
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and
