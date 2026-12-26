@@ -34140,6 +34140,7 @@ async def test_prepare_websocket_response_create_request_injected_anchor_inherit
     assert prepared.request_state.proxy_injected_previous_response_id is True
     assert json.loads(prepared.text_data)["previous_response_id"] == "resp_r2"
     assert prepared.request_state.input_covers_anchor_context is stored_covers_context
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is stored_covers_context
 
 
 @pytest.mark.asyncio

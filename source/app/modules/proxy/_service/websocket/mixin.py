@@ -4020,7 +4020,7 @@ class _WebSocketMixin:
             request_state.fresh_upstream_request_stored_input_count = session_anchor.stored_input_item_count
             request_state.input_item_count = original_input_item_count or request_state.input_item_count
             request_state.input_full_fingerprint = original_input_fingerprint
-            if original_full_resend_payload is not None:
+            if original_full_resend_payload is not None and request_state.input_covers_anchor_context:
                 request_state.fresh_upstream_request_text = _facade()._response_create_text_with_size_guard(
                     original_full_resend_payload,
                     include_type_field=True,
