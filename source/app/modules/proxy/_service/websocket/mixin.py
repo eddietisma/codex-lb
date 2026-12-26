@@ -544,6 +544,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     OwnerForwardRelayFailure as OwnerForwardRelayFailure,
 )
 from app.modules.proxy.load_balancer import (
+    CONTINUITY_OWNER_UNAVAILABLE,
     SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
     AccountLease,
     effective_account_concurrency_caps,
@@ -1487,6 +1488,26 @@ def _websocket_unavailable_account_error(
             error_type="server_error",
         ),
     )
+
+
+async def _websocket_selection_reports_quota_unavailability(
+    proxy: _WebSocketServiceProtocol,
+    account_id: str | None,
+    error_code: str | None,
+) -> bool:
+    if error_code == USAGE_LIMIT_REACHED:
+        return True
+    if error_code not in {None, CONTINUITY_OWNER_UNAVAILABLE} or account_id is None:
+        return False
+    # The selector may report a generic owner failure for a quota-limited
+    # account. Confirm the current status before releasing a full resend.
+    authorization = await _load_owner_authorization(
+        proxy,
+        account_id,
+        timeout_seconds=_WEBSOCKET_OWNER_AUTHORIZATION_TIMEOUT_SECONDS,
+        surface="WebSocket",
+    )
+    return authorization.owner_status in {AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED}
 
 
 async def _authorize_websocket_dispatch_owner(
@@ -4705,8 +4726,7 @@ class _WebSocketMixin:
             if account is not None:
                 break
             if (
-                selection.error_code in {None, USAGE_LIMIT_REACHED}
-                and require_preferred_account
+                require_preferred_account
                 and request_state.previous_response_id is not None
                 and request_state.proxy_injected_previous_response_id
                 and request_state.response_id is None
@@ -4715,6 +4735,9 @@ class _WebSocketMixin:
                 and not request_state.downstream_visible
                 and not request_state.file_required_preferred_account
                 and request_state.affinity_policy.codex_session_source != "turn_state"
+                and await _websocket_selection_reports_quota_unavailability(
+                    proxy, preferred_account_id, selection.error_code
+                )
                 and _prepare_websocket_request_state_for_account_switch(request_state) is not None
             ):
                 preferred_account_id = request_state.preferred_account_id

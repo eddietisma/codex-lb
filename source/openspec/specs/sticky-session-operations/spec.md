@@ -3,7 +3,9 @@
 ## Purpose
 
 Define sticky-session operation contracts so durable sessions, dashboard affinity, and prompt-cache affinity stay distinct.
+
 ## Requirements
+
 ### Requirement: Sticky sessions are explicitly typed
 
 The system SHALL persist each sticky-session mapping with an explicit kind so durable Codex backend affinity, durable dashboard sticky-thread routing, and bounded prompt-cache affinity can be managed independently. Budget-pressure reallocation MUST apply only to mappings whose kind/source is soft. A raw or legacy `codex_session` mapping MUST remain owner-bound because it may represent explicit turn-state continuity; budget pressure MUST NOT delete or rebind it.
@@ -1635,3 +1637,17 @@ apply to the next request; this operation is a soft preference, not an override.
 - **WHEN** reassignment targets a hard/reserved mapping or unavailable account
 - **THEN** the API rejects it without changing mappings or credentials
 
+### Requirement: Confirm quota exhaustion on generic WebSocket owner loss
+
+The proxy MUST verify a rate-limited or quota-exceeded owner before treating a generic continuity-owner selection failure as quota exhaustion. All existing full-history and ownership checks MUST still apply.
+
+#### Scenario: An exhausted owner blocks a verified fresh resend
+
+- **WHEN** selection returns a generic continuity-owner failure before dispatch
+- **AND** fresh owner status confirms quota exhaustion and the proxy retained an account-neutral resend
+- **THEN** the proxy may release its injected anchor and select a replacement
+
+#### Scenario: Owner status is unknown
+
+- **WHEN** fresh authorization cannot establish quota exhaustion after a generic owner failure
+- **THEN** the proxy keeps the owner requirement
