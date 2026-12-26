@@ -1813,7 +1813,11 @@ class _HTTPBridgeSession:
         waiting owner is orphaned. Call under ``pending_lock``.
         """
         ledger = self.reply_ledger()
-        if response_id is None or not ledger.used or any(s.response_id == response_id for s in self.pending_requests):
+        if response_id is None or not ledger.used:
+            return False, None
+        if response_id in ledger.created_ids:
+            return True, None
+        if any(s.response_id == response_id for s in self.pending_requests):
             return False, None
         owner, ledger.unnamed = ledger.unnamed, None
         ledger.created_ids.add(response_id)

@@ -130,6 +130,9 @@ async def test_completed_response_keeps_the_socket_usable(bridge: Any) -> None:
     await _submit(service, session, second)
     # A reasoning prelude may arrive before upstream names the response.
     assert session.output_owner() == (True, second)
+    await _upstream(service, session, _created("resp-first"))
+    assert second.response_id is None
+    assert second.event_queue.empty()
     await _upstream(service, session, _created("resp-second"))
     assert sent == ["first", "second"]
     assert second.response_id == "resp-second"
