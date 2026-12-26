@@ -10,9 +10,11 @@ import app.modules.proxy.api as proxy_api
 import app.modules.proxy.service as proxy_service
 from app.core.config.settings import get_settings
 from app.core.openai.models import CompactResponsePayload
+from app.core.usage.account_limits import AccountUsageLimitState
 from app.db.session import SessionLocal
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService
+from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
 from tests.integration.compact_test_helpers import _make_auth_json
 from tests.integration.test_http_responses_bridge import _FakeBridgeUpstreamWebSocket, _install_bridge_settings
 from tests.integration.test_proxy_websocket_responses import (
@@ -155,6 +157,10 @@ def test_websocket_redirects_reach_upstream_frame(
         selected_models.append(kwargs["model"])
         return SimpleNamespace(id="redirect-account"), upstream
 
+    async def authorize_account(_balancer, _account_id):
+        return OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
+
+    monkeypatch.setattr(proxy_service.LoadBalancer, "authorize_account_fresh", authorize_account)
     monkeypatch.setattr(proxy_service.ProxyService, "_connect_proxy_websocket", connect)
     with TestClient(app_instance) as client:
         api_key = client.portal.call(create_key)
