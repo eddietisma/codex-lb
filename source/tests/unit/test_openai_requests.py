@@ -4,7 +4,6 @@ import json
 import re
 from copy import deepcopy
 from typing import Mapping, cast
-from unittest.mock import patch
 
 import pytest
 from hypothesis import given, settings
@@ -18,10 +17,8 @@ from app.core.openai.requests import (
     _UNSUPPORTED_UPSTREAM_FIELDS,
     ResponsesCompactRequest,
     ResponsesRequest,
-    _compact_fit_selected_indices_to_wire_budget,
-    _compact_reconciled_tool_call_indices,
-    _compact_trim_marker,
-    _compact_trimmed_input_with_markers,
+    ResponsesTextControls,
+    ResponsesTextFormat,
     _estimated_json_array_item_tokens,
     _estimated_json_tokens,
     _input_image_file_reference,
@@ -30,7 +27,8 @@ from app.core.openai.requests import (
     _trim_compact_input_for_upstream,
     extract_input_file_ids,
     extract_input_image_file_references,
-    validate_compact_input_wire_budget,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
 from app.core.types import JsonValue
@@ -530,7 +528,7 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
     # GPT-5.6 catalog entries advertise ``max`` and ``ultra``
     # (codex-rs/models-manager/models.json at rust-v0.144.1); the string-form
     # thinking alias must accept every catalog-advertised effort.
-    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "hi",
@@ -542,6 +540,41 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
         dumped = request.to_payload()
         assert dumped["reasoning"] == {"effort": effort}
         assert "thinking" not in dumped
+
+
+@pytest.mark.parametrize(
+    "alias_payload",
+    [
+        {"reasoningEffort": "disabled"},
+        {"reasoning_effort": "disabled"},
+        {"thinking": {"effort": "disabled"}},
+    ],
+)
+def test_reasoning_alias_fields_preserve_wire_disabled_value(alias_payload: dict[str, JsonValue]):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        **alias_payload,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "disabled"}
+
+
+def test_disabled_thinking_string_remains_inactive_beside_enable_thinking():
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        "thinking": "disabled",
+        "enable_thinking": True,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "medium"}
 
 
 def test_explicit_reasoning_wins_over_provider_thinking_aliases():
@@ -778,6 +811,40 @@ def test_responses_accepts_known_include_values():
     assert request.include == ["reasoning.encrypted_content", "web_search_call.action.sources"]
 
 
+@pytest.mark.parametrize("request_class", [ResponsesRequest, V1ResponsesRequest])
+@pytest.mark.parametrize(
+    "include",
+    [
+        ["reasoning.encrypted_content"],
+        ["output.encrypted_content"],
+        ["reasoning.encrypted_content", "output.encrypted_content"],
+    ],
+)
+def test_responses_accepts_encrypted_output_include(
+    request_class: type[ResponsesRequest] | type[V1ResponsesRequest], include: list[str]
+) -> None:
+    request = request_class.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "include": include})
+    native_request = request.to_responses_request() if isinstance(request, V1ResponsesRequest) else request
+    assert native_request.to_payload()["include"] == include
+
+
+@pytest.mark.parametrize("request_class", [ResponsesRequest, V1ResponsesRequest])
+def test_responses_rejects_unknown_include_with_encrypted_output(
+    request_class: type[ResponsesRequest] | type[V1ResponsesRequest],
+) -> None:
+    with pytest.raises(ValidationError, match=r"Unsupported include value: output\.unsupported"):
+        request = request_class.model_validate(
+            {
+                "model": "gpt-5.1",
+                "instructions": "hi",
+                "input": [],
+                "include": ["output.encrypted_content", "output.unsupported"],
+            }
+        )
+        if isinstance(request, V1ResponsesRequest):
+            request.to_responses_request()
+
+
 def test_responses_accepts_previous_response_id_without_conversation():
     payload = {
         "model": "gpt-5.1",
@@ -847,62 +914,124 @@ def test_responses_input_system_message_moves_to_instructions():
     ]
 
 
-@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
-@pytest.mark.parametrize("instructions", ["primary", None])
-def test_responses_input_developer_message_stays_in_input(request_type, instructions):
-    # ``previous_response_id`` carries a response's ``input`` forward but not its
-    # ``instructions`` (issue #2563), so developer messages must stay in ``input``.
-    developer = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev"}]}
-    user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
-    payload = {"model": "gpt-5.1", "input": [developer, user]}
-    if instructions is not None:
-        payload["instructions"] = instructions
+_JSON_OBJECT_TEXT: JsonValue = {"format": {"type": "json_object"}}
 
-    request = request_type.model_validate(payload)
 
-    assert request.instructions == (instructions or "")
+def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "primary",
+        "input": [
+            {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+            {"type": "message", "role": "system", "content": "Be brief."},
+            {"type": "message", "role": "developer", "content": "Keep formatting strict."},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        ],
+        "text": _JSON_OBJECT_TEXT,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "primary\nBe brief."
+    assert request.input == [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+        {"type": "message", "role": "developer", "content": "Keep formatting strict."},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
+
+
+def test_responses_json_object_developer_json_instruction_stays_in_place():
+    developer: JsonValue = {"role": "developer", "content": "Reply with a JSON object."}
+    user: JsonValue = {"role": "user", "content": "hi"}
+    payload = {"model": "gpt-5.1", "input": [developer, user], "text": _JSON_OBJECT_TEXT}
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == ""
     assert request.input == [developer, user]
-    assert request.to_payload()["input"] == [developer, user]
+    assert ResponsesRequest.model_validate(request.to_payload()).to_payload() == request.to_payload()
 
 
-@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
-def test_responses_input_developer_message_is_sanitized_like_other_messages(request_type):
-    # Upstream rejects these keys and part types on every message role, so the
-    # developer message stays in ``input`` but loses them like a user message would.
-    developer = {
+def test_responses_json_object_input_is_the_same_on_every_turn():
+    """The kept instruction does not depend on later user turns, so the input
+    prefix, and with it the prompt cache, stays the same as the thread grows."""
+    system: JsonValue = {"role": "system", "content": "Answer in JSON."}
+    first_turn = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "input": [system, {"role": "user", "content": "Say hello."}], "text": _JSON_OBJECT_TEXT}
+    )
+    later_turn = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "input": [
+                system,
+                {"role": "user", "content": "Say hello."},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]},
+                {"role": "user", "content": "add a date field to that json"},
+            ],
+            "text": _JSON_OBJECT_TEXT,
+        }
+    )
+
+    assert isinstance(first_turn.input, list) and isinstance(later_turn.input, list)
+    assert later_turn.input[: len(first_turn.input)] == first_turn.input
+    assert later_turn.instructions == first_turn.instructions == ""
+
+
+def test_responses_json_object_reads_typed_text_controls():
+    request = ResponsesRequest(
+        model="gpt-5.1",
+        instructions="",
+        input=[{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+        text=ResponsesTextControls(format=ResponsesTextFormat(type="json_object")),
+    )
+
+    assert request.input == [{"role": "developer", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize("text_format", [None, {"format": {"type": "text"}}])
+def test_responses_json_mention_without_json_object_format_is_hoisted(text_format):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.1",
+        "input": [{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+    }
+    if text_format is not None:
+        payload["text"] = text_format
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "Answer in JSON."
+    assert request.input == [{"role": "user", "content": "hi"}]
+
+
+def test_responses_compact_json_instruction_is_hoisted():
+    request = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+            "text": _JSON_OBJECT_TEXT,
+        }
+    )
+
+    assert request.instructions == "Answer in JSON."
+    assert request.input == [{"role": "user", "content": "hi"}]
+    assert "text" not in request.to_payload()
+
+
+def test_responses_json_object_lite_input_is_unchanged():
+    additional_tools: JsonValue = {"type": "additional_tools", "role": "developer", "tools": []}
+    developer_instructions: JsonValue = {
         "type": "message",
         "role": "developer",
-        "reasoning_content": "echo",
-        "reasoning_details": [{"type": "detail"}],
-        "tool_calls": [{"id": "call_1", "name": "f"}],
-        "function_call": {"name": "f", "arguments": "{}"},
-        "content": [{"type": "input_text", "text": "dev"}, {"type": "reasoning", "text": "echo"}],
+        "content": [{"type": "input_text", "text": "Answer in JSON."}],
     }
-    user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    user_message: JsonValue = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [additional_tools, developer_instructions, user_message],
+        "text": _JSON_OBJECT_TEXT,
+    }
+    request = ResponsesRequest.model_validate(payload)
 
-    request = request_type.model_validate({"model": "gpt-5.1", "instructions": "", "input": [developer, user]})
-
-    expected = [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev"}]}, user]
-    assert request.instructions == ""
-    assert request.input == expected
-    assert request.to_payload()["input"] == expected
-
-
-@pytest.mark.parametrize(
-    ("model", "standard_tools", "keep_bundle"),
-    [("gpt-6.1-sol", True, False), ("gpt-6.1-sol", False, True), ("gpt-5.6-sol", True, True)],
-)
-def test_local_gpt61_standard_tools_supersede_historical_lite_bundle(model, standard_tools, keep_bundle):
-    bundle = {"type": "additional_tools", "role": "developer", "tools": [{"type": "custom", "name": "old_shell"}]}
-    message = {"role": "user", "content": "Continue"}
-    raw = {"model": model, "instructions": "", "input": [bundle, message]}
-    if standard_tools:
-        raw["tools"] = []
-    request = ResponsesRequest.model_validate(raw)
-    wire = request.to_payload()
-    assert wire["input"] == ([bundle, message] if keep_bundle else [message])
-    assert request.input == [bundle, message]
-    assert ("tools" in wire) is standard_tools
+    assert request.input == [additional_tools, developer_instructions, user_message]
 
 
 @pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
@@ -967,11 +1096,13 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
         "role": "system",
         "directive": {"mode": "audit"},
     }
+    developer_message = {"type": "message", "role": "developer", "content": "dev"}
     payload = {
         "model": "gpt-5.1",
         "input": [
             developer_directive,
-            {"type": "message", "role": "developer", "content": "dev"},
+            developer_message,
+            {"type": "message", "role": "system", "content": "sys"},
             system_directive,
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         ],
@@ -979,10 +1110,10 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
 
     request = request_type.model_validate(payload)
 
-    assert request.instructions == ""
+    assert request.instructions == "sys"
     assert request.input == [
         developer_directive,
-        {"type": "message", "role": "developer", "content": "dev"},
+        developer_message,
         system_directive,
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
@@ -1113,7 +1244,7 @@ def test_responses_input_system_message_preserves_non_text_parts():
     assert [ref.file_id for ref in extract_input_image_file_references(request.input)] == ["file_456"]
 
 
-def test_responses_input_developer_message_keeps_single_non_text_part():
+def test_responses_input_developer_message_preserves_single_non_text_part():
     payload = {
         "model": "gpt-5.1",
         "instructions": "primary",
@@ -1136,6 +1267,74 @@ def test_responses_input_developer_message_keeps_single_non_text_part():
         }
     ]
     assert extract_input_file_ids(request.input) == {"file_123"}
+
+
+@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
+@pytest.mark.parametrize("instructions", ["primary", "", None])
+@pytest.mark.parametrize("previous_response_id", [None, "resp_prev_1"])
+def test_responses_input_developer_message_stays_in_input(
+    request_type,
+    instructions: str | None,
+    previous_response_id: str | None,
+):
+    """Developer messages must stay in input across prewarms and chained turns (#2563)."""
+    developer_message: JsonValue = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "AGENTS.md instructions"}],
+    }
+    typeless_developer: JsonValue = {"role": "developer", "content": "skill context"}
+    user_message: JsonValue = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "input": [developer_message, typeless_developer, user_message],
+    }
+    if instructions is not None:
+        payload["instructions"] = instructions
+    if previous_response_id is not None and request_type is ResponsesRequest:
+        payload["previous_response_id"] = previous_response_id
+
+    request = request_type.model_validate(payload)
+
+    expected_instructions = instructions if instructions is not None else ""
+    assert request.instructions == expected_instructions
+    assert request.input == [developer_message, typeless_developer, user_message]
+    dumped = request.to_payload()
+    assert dumped["instructions"] == expected_instructions
+    assert dumped["input"] == [developer_message, typeless_developer, user_message]
+    if request_type is ResponsesRequest:
+        assert request._codex_lb_hoisted_instruction_positions == ()
+
+
+def test_responses_input_developer_message_sanitizes_interleaved_fields_and_tracks_system_hoist_positions():
+    """Retained developer message items still undergo input sanitization and anchor system hoist indices."""
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "instructions": "primary",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "dev rule"}],
+                "reasoning_content": "strip me",
+                "tool_calls": [{"id": "call_1"}],
+            },
+            {"role": "system", "content": "sys rule"},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "primary\nsys rule"
+    assert request.input == [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "dev rule"}],
+        },
+        {"role": "user", "content": "hi"},
+    ]
+    assert request._codex_lb_hoisted_instruction_positions == (1,)
 
 
 def test_responses_compact_input_system_message_moves_to_instructions():
@@ -1926,8 +2125,7 @@ def test_compact_trimming_keeps_accepted_file_reference_while_eliding_inline_ima
     assert "data:image/png;base64" not in json.dumps(dumped_input)
 
 
-@pytest.mark.parametrize("image_size", [500_000, 1024 * 1024])
-def test_compact_trimming_preserves_only_bounded_hosted_computer_screenshots(image_size):
+def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
     payload = {
         "model": "gpt-5.6-sol",
         "instructions": "",
@@ -1942,37 +2140,92 @@ def test_compact_trimming_preserves_only_bounded_hosted_computer_screenshots(ima
                 "call_id": "call-computer",
                 "output": {
                     "type": "computer_screenshot",
-                    "image_url": "data:image/png;base64," + "A" * image_size,
+                    "image_url": "data:image/png;base64," + "A" * 500_000,
                 },
             },
         ],
     }
 
-    request = ResponsesCompactRequest.model_validate(payload)
-    if image_size == 500_000:
-        prepared = request.to_payload()
-        assert prepared["input"] == payload["input"]
-        validate_compact_input_wire_budget(prepared)
-    else:
-        with pytest.raises(ClientPayloadError) as raised:
-            request.to_payload()
-        assert raised.value.code == "responses_compact_input_too_large"
-        assert raised.value.param == "input"
+    with pytest.raises(ClientPayloadError) as raised:
+        ResponsesCompactRequest.model_validate(payload).to_payload()
+
+    assert raised.value.code == "responses_compact_input_too_large"
+    assert raised.value.param == "input"
+    # The error names the item compaction cannot slim, instead of only the generic size failure (#1950).
+    message = str(raised.value)
+    assert "cannot be trimmed without removing required state anchors" in message
+    assert hosted_computer_screenshot_note(1, slimmer="compaction") in message
 
 
-def test_compact_final_wire_budget_limits_combined_hosted_screenshot_bytes_and_text():
-    screenshot: JsonValue = {
-        "type": "computer_call_output",
-        "call_id": "call-screenshot",
-        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 600_000},
+def test_compact_fail_closed_error_without_hosted_screenshot_keeps_generic_message():
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "exec",
+                        "format": {"type": "grammar", "syntax": "lark", "definition": "x" * 500_000},
+                    }
+                ],
+            },
+            {"type": "message", "role": "user", "content": "latest request"},
+        ],
     }
-    second_screenshot = {**cast(dict[str, JsonValue], screenshot), "call_id": "call-second-screenshot"}
-    long_text: JsonValue = {"role": "user", "content": "A" * 400_000}
 
-    for input_items in ([screenshot, second_screenshot], [screenshot, long_text]):
-        with pytest.raises(ClientPayloadError) as raised:
-            validate_compact_input_wire_budget({"input": input_items})
-        assert raised.value.code == "responses_compact_input_too_large"
+    with pytest.raises(ClientPayloadError) as raised:
+        ResponsesCompactRequest.model_validate(payload).to_payload()
+
+    assert raised.value.code == "responses_compact_input_too_large"
+    assert str(raised.value) == (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+
+
+def test_hosted_computer_screenshot_count_counts_only_inline_hosted_screenshots():
+    inline = "data:image/png;base64,AAAA"
+    items: list[JsonValue] = [
+        {
+            "type": "computer_call_output",
+            "call_id": "a",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "b",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "c",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/shot.png"},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "d",
+            "output": {"type": "computer_screenshot", "file_id": "file-1"},
+        },
+        {"type": "function_call_output", "call_id": "e", "output": [{"type": "input_image", "image_url": inline}]},
+        {"type": "computer_call", "call_id": "a", "action": {"type": "screenshot"}},
+        "not an item",
+    ]
+
+    assert hosted_computer_screenshot_count(items) == 2
+    assert hosted_computer_screenshot_count([]) == 0
+
+
+def test_hosted_computer_screenshot_note_names_the_item_type_and_count():
+    single = hosted_computer_screenshot_note(1, slimmer="compaction")
+    plural = hosted_computer_screenshot_note(3, slimmer="codex-lb")
+
+    assert "a hosted computer screenshot (computer_call_output with a computer_screenshot output)" in single
+    assert "that compaction cannot slim; remove the screenshot or start a new thread." in single
+    assert "3 hosted computer screenshots (computer_call_output with a computer_screenshot output)" in plural
+    assert "that codex-lb cannot slim; remove the screenshots or start a new thread." in plural
 
 
 def test_compact_trimming_elides_data_url_inside_string_tool_output():
@@ -2150,69 +2403,6 @@ def _compact_call_item(item_type: str, call_id: str) -> dict[str, JsonValue]:
     else:
         raise AssertionError(f"unexpected compact call type: {item_type}")
     return item
-
-
-@pytest.mark.parametrize("call_type", ["function_call", "custom_tool_call", "apply_patch_call"])
-@pytest.mark.parametrize(
-    ("selected", "budget", "required", "allow_additions", "expected"),
-    [
-        ({0}, 10, set(), True, set()),
-        ({1}, 10, set(), True, set()),
-        ({2}, 10, set(), True, {2, 3}),
-        ({3}, 10, set(), True, {2, 3}),
-        ({4}, 10, set(), True, {4}),
-        ({5}, 10, set(), True, set()),
-        ({4}, 10, {1}, True, {1, 4}),
-        ({0}, 10, {0}, True, {0}),
-        ({4}, 1, set(), True, set()),
-        ({3}, 1, set(), True, set()),
-        ({2}, 10, set(), False, set()),
-        ({3}, 10, set(), False, set()),
-        ({2, 3}, 10, set(), False, {2, 3}),
-        ({1, 4}, 10, set(), False, {4}),
-        ({3, 4}, 3, set(), True, {2, 3}),
-        ({7}, 10, set(), True, {6, 7}),
-        (set(range(10)), 10, set(), True, {2, 3, 4, 6, 7, 8, 9}),
-    ],
-)
-def test_compact_reconciliation_preserves_duplicate_id_matching_and_selection_order(
-    call_type: str,
-    selected: set[int],
-    budget: int,
-    required: set[int],
-    allow_additions: bool,
-    expected: set[int],
-):
-    other_call_type = "custom_tool_call" if call_type == "function_call" else "function_call"
-    call_id = "reused"
-
-    def output(item_type: str) -> JsonValue:
-        return {"type": f"{item_type}_output", "call_id": call_id, "output": "done"}
-
-    items: list[JsonValue] = [
-        output(call_type),
-        _compact_call_item(call_type, call_id),
-        _compact_call_item(call_type, call_id),
-        output(call_type),
-        output(call_type),
-        output(call_type),
-        _compact_call_item(other_call_type, call_id),
-        output(other_call_type),
-        _compact_call_item(call_type, call_id),
-        output(call_type),
-    ]
-
-    assert (
-        _compact_reconciled_tool_call_indices(
-            items,
-            selected,
-            token_counts=[1] * len(items),
-            token_budget=budget,
-            required_indices=required,
-            allow_pair_additions=allow_additions,
-        )
-        == expected
-    )
 
 
 @pytest.mark.parametrize(
@@ -2915,78 +3105,6 @@ def test_compact_state_anchor_matches_duplicate_call_id_by_occurrence():
     assert latest in dumped_input
 
 
-@given(
-    rows=st.lists(
-        st.tuples(
-            st.sampled_from(
-                [
-                    "message",
-                    "function_call",
-                    "function_call_output",
-                    "custom_tool_call",
-                    "custom_tool_call_output",
-                    "apply_patch_call",
-                    "apply_patch_call_output",
-                ]
-            ),
-            st.sampled_from(["a", "b"]),
-            st.sampled_from(["", "x" * 200, '한글 😀\\"\n' * 20]),
-            st.integers(min_value=0, max_value=9999),
-            st.booleans(),
-            st.booleans(),
-            st.booleans(),
-        ),
-        max_size=30,
-    ),
-    budget=st.integers(min_value=1, max_value=2000),
-)
-@settings(max_examples=300)
-def test_compact_incremental_wire_budget_matches_full_serialization(
-    rows: list[tuple[str, str, str, int, bool, bool, bool]], budget: int
-):
-    items: list[JsonValue] = [
-        {"type": item_type, "call_id": call_id, "content": text} for item_type, call_id, text, *_ in rows
-    ]
-    token_counts = [row[3] for row in rows]
-    selected = {index for index, row in enumerate(rows) if row[4]}
-    required = {index for index in selected if rows[index][5]}
-    priority = {index for index, row in enumerate(rows) if row[6]}
-    expected = set(selected)
-    optional = sorted(
-        selected - required,
-        key=lambda index: (0, 0, -index) if index in priority else (1, min(index, len(items) - 1 - index), index),
-        reverse=True,
-    )
-    marker_budget = max(
-        0, budget - _estimated_json_array_item_tokens(_compact_trim_marker(omitted_items=0, omitted_tokens=0))
-    )
-    for index in optional:
-        if _estimated_json_tokens(_compact_trimmed_input_with_markers(items, token_counts, expected)) <= budget:
-            break
-        if index not in expected:
-            continue
-        trial = _compact_reconciled_tool_call_indices(
-            items,
-            expected - {index},
-            token_counts=token_counts,
-            token_budget=marker_budget,
-            required_indices=required,
-            allow_pair_additions=False,
-        )
-        if required <= trial and trial != expected:
-            expected = trial
-
-    with patch("app.core.openai.requests._MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS", budget):
-        actual = _compact_fit_selected_indices_to_wire_budget(
-            items,
-            token_counts,
-            selected_indices=selected,
-            required_indices=required,
-            priority_indices=priority,
-        )
-    assert actual == expected
-
-
 def test_compact_backtracking_drops_optional_tool_pair_when_markers_exceed_budget():
     optional_call = {
         "type": "function_call",
@@ -3606,6 +3724,13 @@ def test_extract_input_file_ids_string_input_returns_empty_set():
     assert extract_input_file_ids("Hello world") == set()
 
 
+@pytest.mark.parametrize("item_type", [[], {}])
+def test_extract_input_file_ids_preserves_content_references_with_non_string_item_type(item_type):
+    assert extract_input_file_ids(
+        [{"type": item_type, "content": [{"type": "input_file", "file_id": "file_123"}]}]
+    ) == {"file_123"}
+
+
 def test_extract_input_file_ids_finds_actual_input_references_but_not_tool_metadata():
     input_value: list[JsonValue] = [
         {
@@ -3712,3 +3837,54 @@ def test_extract_input_image_file_references_collects_tool_output_paths():
         (0, None, "file_tool"),
         (0, None, "file_nested"),
     ]
+
+
+def test_to_payload_normalizes_persistent_configuration_update_on_outbound_copy():
+    persistent_update = {"type": "configuration_update", "reasoning": {"effort": " PERSISTENT ", "summary": "auto"}}
+    disabled_update = {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    high_update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        persistent_update,
+        disabled_update,
+        high_update,
+    ]
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": raw_input,
+        }
+    )
+
+    outbound = request.to_payload()
+    outbound_input = cast(list[dict[str, object]], outbound["input"])
+
+    assert outbound_input[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert outbound_input[2] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert outbound_input[3] == {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    # Caller objects and parsed model input stay untouched.
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "
+    assert cast(dict[str, object], cast(list[object], request.input)[1])["reasoning"] == {
+        "effort": " PERSISTENT ",
+        "summary": "auto",
+    }
+
+    compact = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [persistent_update, disabled_update],
+        }
+    )
+    compact_outbound = compact.to_payload()
+    compact_input = cast(list[dict[str, object]], compact_outbound["input"])
+    assert compact_input[0] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert compact_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "

@@ -44,6 +44,31 @@ After startup migrations report success, the system SHALL verify that the live d
 - **THEN** the system logs the drift details as an error
 - **AND** it does not silently suppress the drift context
 
+### Requirement: Guarded recovery guidance for unknown revisions
+
+Upgrade and migration-disabled startup MUST explain metadata-only stamping when they reject an unknown revision. The diagnostic MUST offer a matching or newer image, require verified compatibility, ended migration transactions, a recoverable database backup and encryption key, and explain the need for a build containing both revisions. Failed upgrade MUST leave migration metadata and application data untouched. Guidance MUST be available from published documentation.
+
+#### Scenario: Upgrade against a newer revision
+
+- **GIVEN** a database records a revision unknown to the running build
+- **WHEN** the operator runs the migration upgrade CLI
+- **THEN** the command fails with the unknown-revision diagnostic and guarded stamp guidance
+- **AND** the recorded revision, schema and application data remain unchanged
+
+#### Scenario: Unknown revision cannot be stamped by the old build
+
+- **GIVEN** the current revision is absent from the running build
+- **WHEN** the operator runs the existing stamp CLI to a locally known revision
+- **THEN** the command fails without changing the revision
+- **AND** documentation directs the operator to a build containing both revisions instead of deleting or purging migration metadata
+
+#### Scenario: Rollback image reports expected schema drift
+
+- **GIVEN** a disposable copy proved read and write compatibility with the rollback image
+- **WHEN** checks after stamping report exactly the schema drift seen in rehearsal
+- **THEN** the runbook explains the temporary override allowed by the Startup schema drift guard, including the effect on migration failures
+- **AND** it requires startup and read/write verification before traffic resumes and restores fail-fast after a matching image is redeployed and schema alignment is verified
+
 ### Requirement: Request-log account deletion preserves historical rows
 
 The database schema SHALL preserve historical `request_logs` rows when their parent account is deleted. The schema MUST support a nullable request-log soft-delete marker and MUST NOT use a cascading account foreign key that deletes request-log history.
@@ -204,6 +229,27 @@ sidecar WAL file.
 - **WHEN** the pre-migration backup is created
 - **THEN** those rows are queryable from the backup database
 - **AND** the backup passes SQLite integrity checking
+
+### Requirement: Online migration revision progress
+
+Online upgrades MUST log each revision and direction before execution and its elapsed seconds on completion or failure. Progress MUST omit SQL, parameters, DSNs, revision descriptions and exception text. CLI upgrades MUST use configured text or JSON output. Completion MUST NOT claim transaction commit. Failures MUST propagate and prevent later revisions. No-op upgrades MUST omit execution events.
+
+#### Scenario: Pending revisions execute
+
+- **WHEN** an online upgrade executes pending revisions
+- **THEN** each revision has an ordered start and execution-complete event with nonnegative elapsed seconds
+- **AND** the start event is available before the revision runs
+
+#### Scenario: A revision fails
+
+- **WHEN** revision execution raises an exception
+- **THEN** a failure event identifies the revision and elapsed seconds without the exception text
+- **AND** the original failure propagates and no later revision starts
+
+#### Scenario: Database is current
+
+- **WHEN** an upgrade has no pending revisions
+- **THEN** no revision start or completion events are emitted
 
 ### Requirement: Startup migrations are mutually exclusive across processes
 
@@ -513,14 +559,120 @@ remain for operator recovery.
 - **THEN** recovery MUST fail before deleting sidecars, writing output, or
   moving the source
 
-### Requirement: Throughput covering index
+### Requirement: Migration authoring accepts converged parallel history
 
-The schema SHALL include a partial request-log index on requested time restricted to successful, normal, undeleted requests with positive output tokens and positive latency. PostgreSQL SHALL include the account, model, reasoning effort, recorded plan, output tokens and latency columns. Upgrade and downgrade SHALL create and remove this index without changing request data.
+Migration topology validation MUST reject a new revision that branches from an upstream ancestor with existing descendants unless the checkout has a revision joining that lineage with every upstream head. A converged checkout MUST keep one canonical head and MUST NOT require rewriting the identifiers or parentage of applied revisions. A merge that omits an upstream head MUST NOT suppress the fork finding.
 
-#### Scenario: Existing deployment upgrades
-- **WHEN** an existing database upgrades to the throughput index revision
-- **THEN** the index exists and historical request rows are unchanged
+#### Scenario: Parallel history is joined explicitly
 
-#### Scenario: Index revision is reversed
-- **WHEN** the throughput index revision is downgraded
-- **THEN** the index is removed and historical request rows are unchanged
+- **GIVEN** a branch revision and an upstream revision descend from the same earlier revision
+- **AND** a merge revision joins the branch lineage with every upstream head
+- **WHEN** migration topology is checked against upstream
+- **THEN** the converged lineage is accepted with its revision identifiers and parentage unchanged
+
+#### Scenario: A merge omits the current upstream head
+
+- **GIVEN** a new revision branches from an upstream ancestor
+- **AND** its merge does not descend from every current upstream head
+- **WHEN** migration topology is checked against upstream
+- **THEN** the fork finding remains an error
+
+### Requirement: Usage-limit migrations converge on one head
+
+Databases from the scalar usage-limit lineage, the upstream-integrated lineage, the per-window override lineage, and the upstream head MUST all upgrade to the one canonical head. Upgrades MUST apply every required upstream schema change, keep saved enabled flags and default and override percentages, and add disabled policy fields to databases that had none. Previously applied revision identifiers MUST remain recognized.
+
+#### Scenario: A scalar usage-limit database upgrades
+
+- **GIVEN** a database applied the scalar usage-limit revision and saved enabled and disabled policies
+- **WHEN** it upgrades to the canonical head
+- **THEN** upstream schema and override columns are present and the saved policies are unchanged
+
+#### Scenario: An override database joins the canonical lineage
+
+- **WHEN** a database that already applied upstream schema and per-window overrides upgrades to the canonical head
+- **THEN** it reaches one head without duplicate-schema failures
+- **AND** its default and override values are unchanged
+
+#### Scenario: An upstream database adds usage limits
+
+- **WHEN** a database at the upstream head upgrades to the canonical head
+- **THEN** usage-limit fields are added with every policy disabled
+
+### Requirement: Historical usage-limit stamps are reconciled against installed schema
+
+Upgrade tooling MUST support the historical scalar, override, and merge usage-limit schemas preceding the linear migration graph as well as the same revision stamps produced by that linear graph. It MUST distinguish these states using installed schema, apply missing upstream changes, and preserve saved policies, account credentials, and unrelated data. It MUST preserve credential retirement when already applied. An unrecognized historical combination MUST fail clearly rather than silently declare an incomplete schema upgraded. A recognized canonical table, column, and credential state MUST retain ordinary index-drift handling.
+
+#### Scenario: Historical scalar schema lacks upstream dashboard tables
+
+- **WHEN** a historical scalar or override schema upgrades under the linear graph
+- **THEN** the complete upstream schema and usage-limit columns are installed with existing values preserved
+
+#### Scenario: Historical first merge lacks override columns
+
+- **WHEN** a historical first-merge database upgrades
+- **THEN** both override columns are installed and existing account data is preserved
+
+#### Scenario: Reparented schema has the same stamp
+
+- **WHEN** a database produced by the linear graph upgrades with the same scalar or override stamp
+- **THEN** already-applied upstream changes are not destructively replayed
+
+#### Scenario: Canonical schema has ordinary index drift
+
+- **WHEN** a canonical usage-limit schema is missing an index but retains its upstream table, column, and credential state
+- **THEN** upgrade tooling uses the ordinary migration ledger and reports index drift through the existing checks without treating the database as an unknown historical installation
+
+### Requirement: Relative upgrade target survives ledger repair
+
+A retry of a relative upgrade interrupted by historical usage-limit ledger repair MUST use the target resolved before the ledger was rewound. An explicit upgrade target MUST remain available after an interruption.
+
+#### Scenario: A relative upgrade stops after committing the checkpoint
+
+- **WHEN** a relative upgrade is interrupted after committing the historical repair checkpoint and before running Alembic
+- **AND** the same upgrade is retried
+- **THEN** it reaches the revision resolved against the original ledger
+
+### Requirement: Relative retry from a retained repair checkpoint
+
+Upgrade tooling MUST preserve the resolved target of a relative request started while a historical usage-limit repair checkpoint remains.
+
+#### Scenario: A pending relative upgrade applies before interruption
+
+- **GIVEN** a historical repair checkpoint remains after an earlier upgrade
+- **WHEN** a relative upgrade reaches its target but stops before clearing the repair state
+- **THEN** retrying the same relative request stays at that target
+
+### Requirement: Container startup migrations own termination signals
+
+During a startup migration, a shipped entrypoint MUST handle SIGTERM and SIGINT, forward each handler-observed signal to the active migration child, and reap that child before exit or handoff. The first termination handler invocation determines the `128 + signal` exit status; pending signals can coalesce or be dispatched out of arrival order. Once a handler runs, startup MUST NOT launch the application even if the child succeeds.
+
+A migration that exits without parent interruption MUST preserve its status: a positive nonzero status MUST be returned unchanged, a signal termination MUST be normalized to `128 + signal`, and only status zero MAY continue to application startup.
+
+#### Scenario: SIGTERM interrupts startup migration
+
+- **WHEN** a shipped container entrypoint receives SIGTERM while its startup-migration child is active
+- **THEN** the same signal is delivered to the migration child
+- **AND** the child is reaped before the supervisor exits
+- **AND** the supervisor exits with status `143`
+- **AND** the application is not launched
+
+#### Scenario: SIGINT interrupts startup migration
+
+- **WHEN** a shipped container entrypoint receives SIGINT while its startup-migration child is active
+- **THEN** the same signal is delivered to the migration child
+- **AND** the child is reaped before the supervisor exits
+- **AND** the supervisor exits with status `130`
+- **AND** the application is not launched
+
+#### Scenario: Startup migration succeeds
+
+- **WHEN** the startup-migration child exits with status zero and the supervisor received no termination signal
+- **THEN** the child is reaped
+- **AND** the application launch continues exactly once
+
+#### Scenario: Startup migration fails
+
+- **WHEN** the startup-migration child exits nonzero and the supervisor received no termination signal
+- **THEN** the child is reaped
+- **AND** the supervisor returns the child's positive status unchanged or normalizes its terminating signal to `128 + signal`
+- **AND** the application is not launched

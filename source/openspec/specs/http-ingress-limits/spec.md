@@ -2,9 +2,7 @@
 
 ## Purpose
 Incremental, budget-reusing bounds on raw HTTP request ingress, including encoded bodies before and after decompression and exact route-owned multipart exceptions.
-
 ## Requirements
-
 ### Requirement: Raw HTTP request ingress is bounded incrementally
 
 The service MUST enforce the applicable request-body budget against actual raw bytes received for each guarded HTTP request. It MUST reject the request before exposing a chunk that would make the cumulative raw body exceed the budget, and it MUST NOT prebuffer the complete body solely to enforce this limit.
@@ -12,12 +10,12 @@ The service MUST enforce the applicable request-body budget against actual raw b
 #### Scenario: Declared oversized body is rejected before downstream parsing
 
 - **WHEN** a guarded HTTP request declares a valid `Content-Length` greater than its applicable budget
-- **THEN** the service returns the applicable size error without invoking downstream request-body parsing
+- **THEN** the service returns HTTP 413 without invoking downstream request-body parsing
 
 #### Scenario: Chunked body crosses the budget
 
 - **WHEN** a guarded HTTP request has no usable `Content-Length` and its received chunks cumulatively exceed the applicable budget
-- **THEN** the service returns the applicable size error
+- **THEN** the service returns HTTP 413
 - **AND** the chunk that crosses the budget is not exposed to downstream body parsing
 
 #### Scenario: Exact-boundary body is accepted by the ingress guard
@@ -32,7 +30,7 @@ The service MUST enforce the applicable request-body budget against actual raw b
 
 ### Requirement: HTTP ingress reuses existing budgets
 
-The service MUST use the fixed general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB, in `app/core/ingress_limits.py`) as the general raw and decompressed HTTP request-body budget. When an owning route capability defines a larger fixed budget, the ingress guard MUST use that route's budget and any associated admission limit. The budgets MUST NOT be operator-configurable.
+The service MUST use the fixed general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB, in `app/core/ingress_limits.py`) as the general raw and decompressed HTTP request-body budget. When an owning route capability defines a larger fixed budget (the Responses budget `MAX_DECOMPRESSED_RESPONSES_BODY_BYTES`, 128 MiB, in the same module), the ingress guard MUST use that route budget. Neither budget is operator-configurable; the HTTP ingress guard MUST NOT add a setting or change the fixed values.
 
 Route-specific budget and error-envelope selection MUST use the application-relative route path after removing any matching ASGI `root_path` prefix.
 
@@ -81,12 +79,12 @@ For request bodies using `gzip`, `deflate`, `zstd`, `identity`, or supported sta
 #### Scenario: Encoded raw body exceeds the budget
 
 - **WHEN** a generic-guarded encoded request's raw bytes exceed the applicable budget before decompression
-- **THEN** the service returns the applicable size error before attempting to hold an unbounded encoded body
+- **THEN** the service returns HTTP 413 before attempting to hold an unbounded encoded body
 
 #### Scenario: Expanded body exceeds the budget
 
 - **WHEN** a generic-guarded encoded request is within the raw budget but expands beyond the applicable decompressed budget
-- **THEN** the service returns the applicable size error
+- **THEN** the service returns HTTP 413
 
 #### Scenario: Supported stacked encoding remains compatible
 
@@ -101,8 +99,6 @@ For request bodies using `gzip`, `deflate`, `zstd`, `identity`, or supported sta
 ### Requirement: HTTP ingress failures use the path-family error envelope
 
 Ingress failures on `/v1/*`, `/backend-api/*`, `/api/codex/*`, and `/internal/bridge/*` MUST use an OpenAI-compatible error envelope with `type = invalid_request_error`. Equivalent paths MUST be classified after the existing outer path canonicalization. Other ingress paths MUST retain the dashboard-compatible error envelope. Oversized requests MUST use `code = payload_too_large`; malformed or unsupported compression MUST use `code = invalid_request_error` on OpenAI paths and `code = invalid_request` on other paths.
-
-Size errors MUST use HTTP 413 except when a route-specific client contract specifies another status.
 
 #### Scenario: OpenAI path rejects an oversized body
 
@@ -336,10 +332,23 @@ leaves a 3.3x margin).
   integer
 - **THEN** startup fails with an error naming the flag and variable
 
-### Requirement: Terminal size rejection for native Codex HTTP
+### Requirement: SCIM body admission stops at the route limit
 
-The native Responses HTTP route MUST return HTTP 400 with `payload_too_large` and recovery guidance when a native Codex request exceeds its raw or decompressed limit. Other requests MUST retain their existing HTTP status and size limits.
+SCIM resource writes MUST enforce their 64 KiB body limit while consuming
+the request stream. An oversized request MUST stop receiving at the first
+chunk that exceeds that limit and MUST return the SCIM 413 envelope without
+writing an account. Buffered body bytes MUST NOT exceed the route limit.
+The existing declared-length precheck MUST remain in effect. A valid body
+split across chunks, including a body exactly at the limit, MUST remain valid.
 
-#### Scenario: HTTP fallback exceeds admission limits
-- **WHEN** a native Codex HTTP Responses request exceeds the applicable byte limit
-- **THEN** the service rejects it before route execution with HTTP 400
+#### Scenario: Stream exceeds the limit without a declared length
+
+- **GIVEN** a SCIM body arrives in several chunks without Content-Length
+- **WHEN** received bytes first exceed 64 KiB
+- **THEN** the API returns SCIM 413 without reading subsequent chunks
+- **AND** it writes no account
+
+#### Scenario: Valid resource arrives in fragments
+
+- **WHEN** a valid resource arrives in several chunks totaling at most 64 KiB
+- **THEN** the API parses the complete resource normally

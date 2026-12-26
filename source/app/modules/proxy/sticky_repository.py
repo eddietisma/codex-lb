@@ -5,11 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import String, and_, case, cast, delete, func, literal_column, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import Insert
+from sqlalchemy.sql import ColumnElement, Insert
 
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind
@@ -25,8 +25,17 @@ from app.modules.sticky_sessions.schemas import StickySessionSortBy, StickySessi
 # bind parameters, which this chunk size also respects.
 _DELETE_ENTRIES_CHUNK_SIZE = 250
 
-_ContinuitySource = Literal["session_header", "thread_header", "turn_state"]
+# Typed provenance of a CODEX_SESSION lookup. This is the single owner of the
+# literal: ``affinity._CodexSessionSource`` aliases it so routing policy and
+# repository lookups cannot drift apart. ``history_session`` is the hard,
+# account-local owner of native history/notes state; it has no legacy raw
+# row and never spills over an account cap.
+_ContinuitySource = Literal["session_header", "thread_header", "turn_state", "history_session"]
 _SESSION_HEADER_ABANDONMENT_SCOPE = "session_header"
+
+# The LF sentinel cannot occur in a raw HTTP header key.
+_CODEX_SELECTION_KEY_PREFIX = "\ncodex-lb-affinity-v1"
+_HISTORY_SESSION_KEY_PREFIX = f"{_CODEX_SELECTION_KEY_PREFIX}:history_session:"
 
 # A same-owner TTL refresh upsert only rewrites ``updated_at``. On hot
 # (key, kind) rows, concurrent requests serialize on that row lock, so the
@@ -40,14 +49,27 @@ _SESSION_HEADER_ABANDONMENT_SCOPE = "session_header"
 _REFRESH_SKIP_TTL_FRACTION = 0.01
 _REFRESH_SKIP_MAX_SECONDS = 15.0
 
-# Only the Live-call ownership namespace is reserved. Other LF-prefixed keys
-# (e.g. the pre-existing "\ncodex-lb-affinity-v1" selection affinities) remain
-# ordinary operator-manageable sessions.
+# Only the Live-call ownership and subagent-lineage marker namespaces are
+# reserved. Other LF-prefixed keys (e.g. the pre-existing
+# "\ncodex-lb-affinity-v1" selection affinities) remain ordinary
+# operator-manageable sessions.
 RESERVED_STICKY_SESSION_KEY_PREFIX = "\ncodex_live_call:"
+# Subagent-lineage markers are routing hints, not session ownership: they stay
+# out of operator listings, hard-mapping outage handling, and fleet counts, and
+# expire on their own TTL sweep.
+SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX = "\ncodex_subagent_lineage:"
+_RESERVED_STICKY_SESSION_KEY_PREFIXES = (
+    RESERVED_STICKY_SESSION_KEY_PREFIX,
+    SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX,
+)
 
 
 def is_reserved_sticky_session_key(key: str) -> bool:
-    return key.startswith(RESERVED_STICKY_SESSION_KEY_PREFIX)
+    return key.startswith(_RESERVED_STICKY_SESSION_KEY_PREFIXES)
+
+
+def is_not_subagent_lineage_key() -> ColumnElement[bool]:
+    return ~StickySession.key.startswith(SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX, autoescape=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +102,7 @@ class StickyOwnerLookup:
     # the deadline against the clock immediately before omitting the write,
     # and must never skip a write that changes the owner account.
     refresh_skip_deadline: datetime | None = None
+    observed_updated_at: datetime | None = None
 
 
 def _continuity_is_abandoned_for_source(
@@ -132,6 +155,7 @@ def _owner_lookup_from_row(
         account_id=row.account_id,
         continuity_abandoned=False,
         refresh_skip_deadline=refresh_skip_deadline,
+        observed_updated_at=to_utc_naive(row.updated_at),
     )
 
 
@@ -161,6 +185,15 @@ def _same_owner_refresh_skip_deadline(
     if age_seconds > skip_window_seconds:
         return None
     return observed_updated_at + timedelta(seconds=skip_window_seconds)
+
+
+def _sqlite_sticky_timestamp():
+    # SQLite defaults omit the fractional part that SQLAlchemy binds.
+    stored = cast(StickySession.updated_at, String)
+    return case(
+        (func.length(stored) == 19, stored.concat(".000000")),
+        else_=func.substr(stored.concat("000000"), 1, 26),
+    )
 
 
 class StickySessionsRepository:
@@ -282,7 +315,11 @@ class StickySessionsRepository:
                     continuity_source,
                 ),
             )
-        return StickyOwnerLookup(account_id=current_account_id, continuity_abandoned=False)
+        return StickyOwnerLookup(
+            account_id=current_account_id,
+            continuity_abandoned=False,
+            observed_updated_at=to_utc_naive(current_updated_at),
+        )
 
     async def release_read_snapshot(self) -> None:
         """End the session's current read transaction.
@@ -455,51 +492,105 @@ class StickySessionsRepository:
             await self._session.commit()
         return result.scalar_one_or_none() is not None
 
-    async def restore_if_current(
+    async def write_probe_affinity(
         self,
         key: str,
+        account_id: str,
         *,
         kind: StickySessionKind,
-        expected_account_id: str | None,
-        restore_account_id: str | None,
+        observed: StickyOwnerLookup,
+        updated_at: datetime,
     ) -> bool:
-        """Restore a sticky owner only if the provisional owner is still current."""
-
-        if not key:
+        """Publish a provisional owner only while the lookup still matches."""
+        if observed.account_id is None:
+            statement = self._build_insert_do_nothing_statement(key, account_id, kind).values(updated_at=updated_at)
+        elif observed.observed_updated_at is None:
             return False
-        if expected_account_id is None:
-            if restore_account_id is None:
-                return True
-            statement = self._build_insert_do_nothing_statement(key, restore_account_id, kind).returning(
-                StickySession.key
-            )
-        elif restore_account_id is None:
-            statement = (
-                delete(StickySession)
-                .where(
-                    StickySession.key == key,
-                    StickySession.kind == kind,
-                    StickySession.account_id == expected_account_id,
-                )
-                .returning(StickySession.key)
-            )
         else:
+            observed_time = observed.observed_updated_at
+            if self._session.get_bind().dialect.name == "sqlite":
+                same_timestamp = _sqlite_sticky_timestamp() == observed_time.isoformat(sep=" ", timespec="microseconds")
+            else:
+                same_timestamp = StickySession.updated_at == observed_time
             statement = (
                 update(StickySession)
                 .where(
                     StickySession.key == key,
                     StickySession.kind == kind,
-                    StickySession.account_id == expected_account_id,
+                    StickySession.account_id == observed.account_id,
+                    same_timestamp,
+                    StickySession.continuity_abandoned_at.is_(None),
+                    StickySession.continuity_abandonment_scope.is_(None),
                 )
-                .values(
-                    account_id=restore_account_id,
-                    updated_at=func.now(),
-                    continuity_abandoned_at=None,
-                    continuity_abandonment_scope=None,
-                )
-                .returning(StickySession.key)
+                .values(account_id=account_id, updated_at=updated_at)
+            )
+        async with sqlite_writer_section():
+            result = await self._session.execute(statement.returning(StickySession.key))
+            await self._session.commit()
+        return result.scalar_one_or_none() is not None
+
+    async def restore_if_current(
+        self,
+        key: str,
+        *,
+        kind: StickySessionKind,
+        expected_account_id: str,
+        expected_updated_at: datetime,
+        observed: StickyOwnerLookup,
+    ) -> bool:
+        """Restore the observed binding only while the probe's write is current."""
+        current_write = (
+            StickySession.key == key,
+            StickySession.kind == kind,
+            StickySession.account_id == expected_account_id,
+            StickySession.updated_at == expected_updated_at,
+            StickySession.continuity_abandoned_at.is_(None),
+            StickySession.continuity_abandonment_scope.is_(None),
+        )
+        if observed.account_id is None:
+            statement = delete(StickySession).where(*current_write)
+        else:
+            assert observed.observed_updated_at is not None
+            statement = (
+                update(StickySession)
+                .where(*current_write)
+                .values(account_id=observed.account_id, updated_at=observed.observed_updated_at)
             )
 
+        async with sqlite_writer_section():
+            result = await self._session.execute(statement.returning(StickySession.key))
+            await self._session.commit()
+        return result.scalar_one_or_none() is not None
+
+    async def get_reassignment_target(self, account_id: str) -> Account | None:
+        return await self._session.scalar(
+            select(Account).where(Account.id == account_id, Account.delete_requested_at.is_(None))
+        )
+
+    async def reassign_prompt_cache(self, key: str, *, expected_account_id: str, target: Account) -> bool:
+        """CAS only soft preference; never rewrite hard ownership or live bridges."""
+        eligible_target = select(Account.id).where(
+            Account.id == target.id,
+            Account.status == target.status,
+            Account.deactivation_reason == target.deactivation_reason,
+            Account.access_token_encrypted == target.access_token_encrypted,
+            Account.routing_policy != "preserve",
+            Account.delete_requested_at.is_(None),
+        )
+        statement = (
+            update(StickySession)
+            .where(
+                StickySession.key == key,
+                StickySession.kind == StickySessionKind.PROMPT_CACHE,
+                StickySession.account_id == expected_account_id,
+                StickySession.continuity_abandoned_at.is_(None),
+                StickySession.continuity_abandonment_scope.is_(None),
+                StickySession.account_id != target.id,
+                eligible_target.exists(),
+            )
+            .values(account_id=target.id, updated_at=func.now())
+            .returning(StickySession.key)
+        )
         async with sqlite_writer_section():
             result = await self._session.execute(statement)
             await self._session.commit()
@@ -649,6 +740,13 @@ class StickySessionsRepository:
             await self._session.commit()
         return deleted
 
+    async def purge_subagent_lineage_markers_before(self, cutoff: datetime) -> int:
+        return await self.purge_before_for_key_prefix(
+            cutoff,
+            kind=StickySessionKind.CODEX_SESSION,
+            key_prefix=SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX,
+        )
+
     async def purge_stale_hard_codex_session_mappings(self, cutoff: datetime, *, now: datetime) -> int:
         """Retire CODEX_SESSION mappings pinned to a durably unusable owner.
 
@@ -699,6 +797,8 @@ class StickySessionsRepository:
            default as a key that was never seen, which is fine this long
            after the fact.
         """
+        # Native history and notes stay on their account even after prolonged downtime.
+        retirable_key = ~StickySession.key.startswith(_HISTORY_SESSION_KEY_PREFIX, autoescape=True)
         now_epoch = naive_utc_to_epoch(to_utc_naive(now))
         unavailable_account_ids = select(Account.id).where(
             Account.status.in_((AccountStatus.PAUSED, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)),
@@ -709,6 +809,8 @@ class StickySessionsRepository:
             update(StickySession)
             .where(
                 StickySession.kind == StickySessionKind.CODEX_SESSION,
+                is_not_subagent_lineage_key(),
+                retirable_key,
                 or_(
                     StickySession.continuity_abandoned_at.is_(None),
                     StickySession.continuity_abandonment_scope.is_not(None),
@@ -726,6 +828,8 @@ class StickySessionsRepository:
         )
         delete_stmt = delete(StickySession).where(
             StickySession.kind == StickySessionKind.CODEX_SESSION,
+            is_not_subagent_lineage_key(),
+            retirable_key,
             StickySession.continuity_abandoned_at.is_not(None),
             StickySession.continuity_abandonment_scope.is_(None),
             StickySession.continuity_abandoned_at < cutoff_naive,
@@ -746,12 +850,27 @@ class StickySessionsRepository:
             insert_fn = sqlite_insert
         else:
             raise RuntimeError(f"StickySession upsert unsupported for dialect={dialect!r}")
-        statement = insert_fn(StickySession).values(key=key, account_id=account_id, kind=kind)
+        written_at = utcnow()
+        if dialect == "sqlite":
+            # SQLite strftime emits milliseconds. Bump by one millisecond
+            # when repeating a write at the same or an earlier clock tick.
+            time_format = "%Y-%m-%d %H:%M:%f"
+            previous = _sqlite_sticky_timestamp()
+            bumped = func.strftime(time_format, StickySession.updated_at, "+0.001 seconds").concat("000")
+            refreshed_at = case(
+                (previous < written_at.isoformat(sep=" ", timespec="microseconds"), written_at),
+                else_=bumped,
+            )
+        else:
+            refreshed_at = func.greatest(
+                StickySession.updated_at + literal_column("INTERVAL '1 microsecond'"), written_at
+            )
+        statement = insert_fn(StickySession).values(key=key, account_id=account_id, kind=kind, updated_at=written_at)
         return statement.on_conflict_do_update(
             index_elements=[StickySession.key, StickySession.kind],
             set_={
                 "account_id": account_id,
-                "updated_at": func.now(),
+                "updated_at": refreshed_at,
                 # A fresh pin fully re-establishes ownership, so any earlier
                 # purge tombstone (see purge_stale_hard_codex_session_mappings)
                 # no longer applies — otherwise this row would keep reporting
@@ -769,7 +888,7 @@ class StickySessionsRepository:
             insert_fn = sqlite_insert
         else:
             raise RuntimeError(f"StickySession insert unsupported for dialect={dialect!r}")
-        statement = insert_fn(StickySession).values(key=key, account_id=account_id, kind=kind)
+        statement = insert_fn(StickySession).values(key=key, account_id=account_id, kind=kind, updated_at=utcnow())
         return statement.on_conflict_do_nothing(index_elements=[StickySession.key, StickySession.kind])
 
     @staticmethod
@@ -781,7 +900,8 @@ class StickySessionsRepository:
         account_query: str | None,
         key_query: str | None,
     ):
-        statement = statement.where(~StickySession.key.startswith(RESERVED_STICKY_SESSION_KEY_PREFIX, autoescape=True))
+        for prefix in _RESERVED_STICKY_SESSION_KEY_PREFIXES:
+            statement = statement.where(~StickySession.key.startswith(prefix, autoescape=True))
         if kind is not None:
             statement = statement.where(StickySession.kind == kind)
         if updated_before is not None:

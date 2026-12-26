@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import csv
 import json
 import sqlite3
 from datetime import datetime, timedelta
+from io import BytesIO, StringIO
 
 import pytest
 from sqlalchemy import event, text
@@ -393,10 +395,40 @@ async def _seed_bulk_history_plan_fixture(session: AsyncSession) -> None:
         entries.append(_entry("acc1", 30.0 + offset, "secondary", recorded_at, 10080))
         entries.append(_entry("acc2", 40.0 + offset, "primary", recorded_at, 300))
         entries.append(_entry("acc2", 50.0 + offset, "secondary", recorded_at, 10080))
-    session.add_all(entries)
-    await session.commit()
-
-    await _vacuum_analyze_usage_history(session)
+    if _dialect_name(session) == "postgresql":
+        # db_setup recreated this test table. Freeze the committed fixture rows
+        # at load time so a snapshot from another connection cannot leave the
+        # visibility map dependent on when VACUUM happens to run.
+        await session.execute(text("TRUNCATE usage_history"))
+        rows = StringIO()
+        csv.writer(rows).writerows(
+            (entry.account_id, entry.used_percent, entry.window, entry.recorded_at, entry.window_minutes)
+            for entry in entries
+        )
+        connection = await session.connection()
+        raw_connection = await connection.get_raw_connection()
+        driver = raw_connection.driver_connection
+        assert driver is not None
+        if connection.dialect.driver == "psycopg":
+            async with driver.cursor() as cursor:
+                async with cursor.copy(
+                    'COPY usage_history (account_id, used_percent, "window", recorded_at, window_minutes) '
+                    "FROM STDIN WITH (FORMAT csv, FREEZE)"
+                ) as copy:
+                    await copy.write(rows.getvalue())
+        else:
+            await driver.copy_to_table(
+                "usage_history",
+                source=BytesIO(rows.getvalue().encode()),
+                columns=("account_id", "used_percent", "window", "recorded_at", "window_minutes"),
+                format="csv",
+                freeze=True,
+            )
+        await session.execute(text("ANALYZE usage_history"))
+        await session.commit()
+    else:
+        session.add_all(entries)
+        await _vacuum_analyze_usage_history(session)
 
 
 async def _vacuum_analyze_usage_history(session: AsyncSession) -> None:
@@ -428,7 +460,7 @@ async def test_bulk_history_since_primary_query_plan_is_index_only_postgresql(db
 
     Sequential and bitmap scans are disabled so the planner has to surface
     its index path for the bulk shape; with the covering payload in place
-    and the visibility map populated (the seed fixture runs VACUUM ANALYZE)
+    and the visibility map populated by the seed fixture
     that path must be an Index Only Scan (a bare index scan would prove the
     payload is missing).
     """
@@ -448,7 +480,7 @@ async def test_bulk_history_since_primary_query_plan_is_index_only_postgresql(db
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '5 hours'
+                      AND recorded_at >= timezone('UTC', now()) - interval '5 hours'
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -489,8 +521,8 @@ async def test_bulk_history_since_cutoff_query_plan_is_index_only_postgresql(db_
                     EXPLAIN (FORMAT JSON)
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
-                    WHERE ((account_id = 'acc1' AND recorded_at >= now() - interval '5 hours')
-                        OR (account_id = 'acc2' AND recorded_at >= now() - interval '7 days'))
+                    WHERE ((account_id = 'acc1' AND recorded_at >= timezone('UTC', now()) - interval '5 hours')
+                        OR (account_id = 'acc2' AND recorded_at >= timezone('UTC', now()) - interval '7 days'))
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -525,7 +557,7 @@ async def test_bulk_history_since_secondary_query_plan_is_index_only_postgresql(
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '7 days'
+                      AND recorded_at >= timezone('UTC', now()) - interval '7 days'
                       AND "window" = 'secondary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -659,7 +691,9 @@ def test_latest_by_account_sqlite_closes_direct_connection(tmp_path, monkeypatch
                 window_minutes integer,
                 credits_has integer,
                 credits_unlimited integer,
-                credits_balance real
+                credits_balance real,
+                response_received_at text,
+                reset_at_is_absolute integer
             )
             """
         )
@@ -1159,6 +1193,41 @@ async def test_trends_by_bucket_uses_latest_sample_window_metadata(db_setup):
 
 
 @pytest.mark.asyncio
+async def test_trends_by_bucket_excludes_no_data_placeholders(db_setup):
+    recorded_at = datetime(2026, 1, 1, 12, 0, 0)
+    async with SessionLocal() as session:
+        accounts_repo = AccountsRepository(session)
+        repo = UsageRepository(session)
+        await accounts_repo.upsert(_make_account("acc_placeholder_trend"))
+        await repo.add_entry(
+            "acc_placeholder_trend",
+            40.0,
+            window="primary",
+            reset_at=9999,
+            window_minutes=300,
+            recorded_at=recorded_at,
+        )
+        await repo.add_entry(
+            "acc_placeholder_trend",
+            0.0,
+            window="primary",
+            reset_at=None,
+            window_minutes=None,
+            recorded_at=recorded_at + timedelta(minutes=5),
+        )
+
+        trends = await repo.trends_by_bucket(
+            since=recorded_at - timedelta(minutes=1),
+            bucket_seconds=86400,
+            window="primary",
+        )
+
+    assert len(trends) == 1
+    assert trends[0].samples == 1
+    assert trends[0].avg_used_percent == pytest.approx(40.0)
+
+
+@pytest.mark.asyncio
 async def test_trends_by_bucket_sqlite_avoids_window_function_for_latest_metadata(db_setup):
     recorded_at = datetime(2026, 1, 1, 12, 0, 0)
     statements: list[str] = []
@@ -1296,6 +1365,34 @@ async def test_bulk_history_since_per_account_row_cap_keeps_newest_rows(db_setup
     assert capped["acc-dense"] == uncapped["acc-dense"][-3:]
     # Under-cap accounts return their full in-cutoff slice on every backend.
     assert [snapshot.used_percent for snapshot in capped["acc-sparse"]] == [90.0, 95.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("floor_minutes", [None, 5, 10], ids=["capped", "split", "all-recent"])
+async def test_capped_history_excludes_placeholders_before_counting_rows(db_setup, floor_minutes: int | None):
+    now = utcnow()
+    account_id = "acc-placeholder-cap"
+    since = now - timedelta(minutes=10)
+    floor = now - timedelta(minutes=floor_minutes) if floor_minutes is not None else None
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account(account_id))
+        repo = UsageRepository(session)
+        snapshots = [
+            await repo.add_entry(
+                account_id,
+                percent,
+                window="secondary",
+                recorded_at=now - timedelta(minutes=age),
+                window_minutes=10080 if measured else None,
+            )
+            for age, percent, measured in [(8, 5.0, True), (7, 0.0, False), (3, 0.0, True), (1, 0.0, False)]
+        ]
+        grouped = await repo.bulk_history_since(
+            [account_id], "secondary", since, per_account_row_cap=1, uncapped_recent_floor=floor
+        )
+
+    expected = snapshots[2:3] if floor is None else [snapshots[0], snapshots[2]]
+    assert [row.id for row in grouped[account_id]] == [row.id for row in expected]
 
 
 @pytest.mark.asyncio
@@ -1464,6 +1561,22 @@ async def test_bulk_history_since_row_cap_all_recent_when_floor_covers_cutoff(db
     assert [s.used_percent for s in grouped["acc-floor-all"]] == [10.0 + i for i in range(8)]
 
 
+def _assert_capped_usage_history_index_only(plan: list[dict], *, branch_count: int) -> None:
+    pending = [plan[0]["Plan"]]
+    scans = []
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("Plans", ()))
+        if node.get("Relation Name") == "usage_history":
+            scans.append(node)
+    assert len(scans) == branch_count, plan
+    for scan in scans:
+        assert scan["Node Type"] == "Index Only Scan", plan
+        assert scan["Index Name"] == "idx_usage_window_raw_account_time_covering", plan
+        assert scan["Actual Rows"] > 0, plan
+        assert scan["Heap Fetches"] == 0, plan
+
+
 @pytest.mark.asyncio
 async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_setup):
     """The capped lateral probes must stay heap-free on the covering indexes.
@@ -1484,10 +1597,10 @@ async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_
             await session.execute(
                 text(
                     """
-                    EXPLAIN (FORMAT JSON)
+                    EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '5 hours'),
-                                 ('acc2', now() - interval '7 days'))
+                    FROM (VALUES ('acc1', timezone('UTC', now()) - interval '5 hours'),
+                                 ('acc2', timezone('UTC', now()) - interval '7 days'))
                          AS account_cutoffs (account_id, cutoff)
                     JOIN LATERAL (
                         SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
@@ -1503,10 +1616,7 @@ async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_
             )
         ).scalar_one()
 
-    plan_json = json.dumps(plan)
-    assert "Index Only Scan" in plan_json
-    assert "idx_usage_window_raw_account_time_covering" in plan_json
-    assert "Seq Scan on usage_history" not in plan_json
+    _assert_capped_usage_history_index_only(plan, branch_count=1)
 
 
 @pytest.mark.asyncio
@@ -1525,10 +1635,14 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
             await session.execute(
                 text(
                     """
-                    EXPLAIN (FORMAT JSON)
+                    EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '7 days', now() - interval '4 hours'),
-                                 ('acc2', now() - interval '7 days', now() - interval '4 hours'))
+                    FROM (VALUES
+                        ('acc1', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours'),
+                        ('acc2', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours')
+                    )
                          AS account_cutoffs (account_id, cutoff, uncapped_floor)
                     JOIN LATERAL (
                         (SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
@@ -1551,11 +1665,7 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
             )
         ).scalar_one()
 
-    plan_json = json.dumps(plan)
-    assert "Index Only Scan" in plan_json
-    assert "idx_usage_window_raw_account_time_covering" in plan_json
-    assert "Seq Scan on usage_history" not in plan_json
-    assert "Index Scan using" not in plan_json
+    _assert_capped_usage_history_index_only(plan, branch_count=2)
 
 
 @pytest.mark.asyncio
@@ -1859,3 +1969,72 @@ async def test_list_quota_keys_postgres_loose_scan_matches_distinct(db_setup):
     assert "codex_spark" in since_keys
     emitted_sql = "\n".join(statements).lower()
     assert "distinct" not in emitted_sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("middle_reset", "middle_minutes", "expected"),
+    [(None, None, 1.0), (None, 0, 1.0), (None, 300, 71.0), (1234567890, None, 71.0)],
+    ids=["missing", "zero-window", "measured-zero-window", "measured-zero-reset"],
+)
+async def test_positive_demand_deltas_filter_unknown_before_lag(
+    db_setup,
+    middle_reset,
+    middle_minutes,
+    expected,
+):
+    now = utcnow()
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("delta-quality"))
+        repo = UsageRepository(session)
+        for index, (used, reset, minutes) in enumerate(
+            [
+                (70.0, 1234567890, 10080),
+                (0.0, middle_reset, middle_minutes),
+                (71.0, 1234567890, 10080),
+            ]
+        ):
+            await repo.add_entry(
+                "delta-quality",
+                used,
+                window="secondary",
+                recorded_at=now + timedelta(seconds=index),
+                reset_at=reset,
+                window_minutes=minutes,
+            )
+        result = await repo.positive_used_percent_deltas_by_account(
+            {"delta-quality": "secondary"},
+            since=now - timedelta(seconds=1),
+            until=now + timedelta(seconds=3),
+        )
+        assert result == {"delta-quality": expected}
+
+
+@pytest.mark.asyncio
+async def test_history_and_aggregates_share_measurement_quality_rules(db_setup):
+    now = utcnow()
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("history-quality"))
+        repo = UsageRepository(session)
+        for index, (used, minutes) in enumerate([(70, 300), (0, None), (71, 300), (0, 300)]):
+            await repo.add_entry(
+                "history-quality",
+                used,
+                window="primary",
+                window_minutes=minutes,
+                recorded_at=now + timedelta(seconds=index),
+            )
+        history = await repo.history_since("history-quality", "primary", now)
+        bulk = await repo.bulk_history_since(["history-quality"], "primary", now)
+        aggregate = await repo.aggregate_since(now, "primary")
+        assert [row.used_percent for row in history] == [70, 71, 0]
+        assert [row.used_percent for row in bulk["history-quality"]] == [70, 71, 0]
+        assert len(aggregate) == 1
+        assert aggregate[0].samples == 3
+        assert aggregate[0].used_percent_avg == 47
+        # Current authorization must still see explicit unknowns, not silently
+        # fall back to an older measured sample.
+        await repo.add_entry("history-quality", 0, window="primary", recorded_at=now + timedelta(seconds=4))
+        snapshot = await repo.account_usage_limit_snapshot("history-quality")
+        assert snapshot is not None and snapshot.primary is not None
+        assert snapshot.primary.used_percent is None

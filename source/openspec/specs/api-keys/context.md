@@ -2,6 +2,12 @@
 
 See `openspec/specs/api-keys/spec.md` for normative requirements.
 
+## Background reset sweep progress
+
+The sweep pages by increasing limit ID and advances from the last selected row even when a guarded update misses. This keeps batches bounded without accumulating skipped IDs or weakening the exact `reset_at` ownership guard.
+
+For example, SQLite text `2026-09-19 10:30:18` parses to the same datetime as `2026-09-19 10:30:18.000000`, but does not equal SQLAlchemy's bound representation. That row remains expired and unchanged; it no longer keeps the sweep in a busy loop or blocks later rows. Timestamp normalization and compatibility in lazy-reset/reservation paths are outside this fix. A row already passed by the cursor is reconsidered on the next scheduled sweep.
+
 ## Request-aware reservation estimate
 
 The admission budget for token and `cost_usd` limits (Requirement
@@ -37,3 +43,15 @@ serialized output and not inside a string literal that the length shortcuts
 (`instructions` >= 8192 chars, or a single chunk that alone covers the
 remaining budget) prove the cap without encoding. Surrogates skipped that way
 yield the 8192 cap like any other large payload.
+
+## Compact cleanup when persistence fails
+
+Compact keeps shielded settlement and immediate fail-safe release, including existing bounded SQLite contention retries. If both fail, no extra detached retry is retained: the durable reservation stays counted until existing stale reclamation can release it. The scheduler runs hourly with a six-hour idle cutoff and a 24-hour hard age ceiling. Quota can remain reserved for hours after a storage outage; the response remains `usage_settlement_failed`, release is unconfirmed and account-health writes remain suppressed.
+
+For example, repeated compact requests that each encounter two failed cleanup writes leave accounted reservations, not an unbounded collection of sleeping retry tasks. The process drain observer reports registered process work, not unresolved durable rows or historical write success.
+
+## Pool-relative limits
+
+A pool share divides a calibrated token or cost budget across a key's devices. For example, 50% of two 1,000-token accounts allows 1,000 tokens. An account-wide reserve would also restrict unrelated keys. Sampling changes in provider quota cannot reliably attribute concurrent usage, so the operator supplies per-plan weights in the same units as the existing limit. Count temporarily exhausted accounts until they leave the pool to avoid charging their consumption twice. A plan without a weight contributes nothing.
+
+The policy shares existing reservation and reset semantics. In-flight requests may settle above estimates. Only the fixed ceiling is enforced by older workers. Upgrade the whole fleet before enabling the policy. Each key remains an independent budget and key administrators retain control.

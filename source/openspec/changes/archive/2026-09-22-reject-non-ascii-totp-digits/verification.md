@@ -1,15 +1,15 @@
 # Verification
 
-Adapted from Soju06/codex-lb PR #2487 at
-`175d8c3a179f4d7518d12f6efc24676254b1aa40`, by Amin and Soju06.
+All three tasks and both specification scenarios are covered. The implementation
+uses ASCII membership as designed; it leaves comparison, time windows, and
+replay handling unchanged.
 
-Local verification on 2026-10-24:
+- Before the fix, all eight new Unicode regression cases raised `TypeError`.
+- After the fix, the complete TOTP unit and dashboard HTTP suites passed: 23 tests.
+- Strict change validation and focused Ruff checks passed.
+- `make lint` passed architecture, cancellation, timing, and settings checks,
+  then failed on main's existing two migration heads and timestamp collision.
+  This change adds or modifies no migration. Upstream PR #2461 addresses that
+  separate blocker.
 
-- Before the fix, eight Unicode unit/HTTP cases failed with `TypeError`; 15 controls passed.
-- After the fix, the TOTP unit and dashboard HTTP suites passed all 23 tests.
-- The combined TOTP and account-selection regression run passed 427 tests.
-- Focused Ruff lint/format and typing checks passed.
-- Strict OpenSpec validation passed all 68 main specifications.
-
-The implementation changes only digit normalization. Comparison, time windows,
-formatted ASCII codes, enrollment state, and replay protection retain coverage.
+No missing requirements, uncovered scenarios, or design deviations were found.

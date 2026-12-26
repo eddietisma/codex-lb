@@ -32,6 +32,8 @@ When the proxy resolves or fails closed a continuity-sensitive follow-up request
 
 The proxy MUST provide an opt-in durable archive of Codex-to-upstream conversation traffic. The archive MUST be enabled by the dashboard setting `conversation_archive_enabled` (the `dashboard_settings` column of that name): a NULL column MUST inherit the deprecated `CODEX_LB_CONVERSATION_ARCHIVE_ENABLED` environment variable and then the code default (off), a non-NULL column MUST win over both, and the effective value and its provenance MUST be reported by the settings API through the single `configuration-tiers` resolver. The archive writer MUST resolve the toggle at its single `archive_enabled()` gate from the last loaded dashboard-settings snapshot (`SettingsCache.cached_row()`, the environment layer before the first load); it MUST NOT read the database or await for it, and the `archive_*` call sites in the upstream HTTP and WebSocket clients MUST NOT resolve the toggle themselves. Once a snapshot has been loaded, invalidating the settings cache MUST NOT return the gate to the environment layer: the last loaded row keeps deciding until a newer one replaces it. The settings cache MUST be refreshed from the cache-invalidation bus rather than only expired, so a dashboard change reaches every replica — including one that is carrying nothing but already-open streams and therefore never pulls a snapshot in on a request — within the invalidation poll interval and without a restart. When enabled, the archive MUST write gzip-compressed newline-delimited JSON records for upstream request payloads, streamed Responses events, compact response payloads, and websocket text or binary frames without performing gzip file I/O in the request event loop during normal operation. The archive writer queue MUST be bounded and MUST apply synchronous write backpressure instead of growing without limit when the background writer is saturated. Archive records MUST include request id, timestamp, direction, traffic kind, transport, account id when known, upstream target metadata, redacted headers, and the full payload or frame body. Credential-bearing headers such as authorization, cookies, proxy authorization, token headers, and API key headers MUST be redacted before persistence. JSON records MUST preserve non-ASCII payload text as UTF-8 rather than Unicode escape sequences. When disabled, no archive file MUST be created by the archive writer. The archive directory (`CODEX_LB_CONVERSATION_ARCHIVE_DIR`) remains environment-only: each replica writes its own local shard, and the dashboard MUST show the directory read-only with that limitation stated. The settings API MUST report the directory to admin principals only and MUST NOT accept it as a write. Admin request-log API rows MUST expose an `archiveRequestId` lookup key when the persisted log id can differ from the archive record request id; guest rows MUST redact that key.
 
+On a shared archive filesystem that supports file locks, only one process MUST seal at a time per directory. Each attempt MUST use unique staging and at most two compression worker threads. The final switch MUST exclude concurrent appends, and a process exit during a switch MUST NOT lose or re-merge archived records.
+
 #### Scenario: operator enables archive for audit
 
 - **WHEN** an operator confirms enabling the conversation archive in the dashboard (or `CODEX_LB_CONVERSATION_ARCHIVE_ENABLED=true` is set while the dashboard value is unset)
@@ -75,7 +77,7 @@ The proxy MUST provide an opt-in durable archive of Codex-to-upstream conversati
 
 #### Scenario: operator views archived traffic
 
-- **GIVEN** conversation archive files exist as `.jsonl.gz` or legacy `.jsonl`
+- **GIVEN** conversation archive files exist as `.jsonl.gz`, `.jsonl.zst` or legacy `.jsonl`
 - **WHEN** an authenticated dashboard admin opens an existing request log detail
 - **THEN** the dashboard can find matching archive records by request id across archive files and display payload plus metadata for that request
 
@@ -459,6 +461,8 @@ shared background task registries.
 ### Requirement: TTFT phase timings are persisted and exported
 The proxy MUST persist nullable low-cardinality request-log fields for TTFT phase analysis and MUST export equivalent Prometheus phase latency observations without labels containing raw API keys, raw session ids, raw affinity keys, request ids, or prompt text.
 
+HTTP Responses attempts MUST also populate the existing nullable `latency_first_upstream_event_ms` and `latency_response_created_ms` fields from actual upstream observations, measured from the same current attempt anchor as `latency_first_token_ms` and `latency_ms`. Pre-attempt selection/admission time MUST remain in `latency_queue_ms`. The first upstream data event and first `response.created` MUST be measured independently from first token-bearing output. Unobserved phases MUST remain null; legitimate zero-millisecond observations MUST be retained. Local heartbeat/comment/sentinel output MUST NOT create an upstream-event timestamp. Upstream `codex.keepalive` events MUST NOT establish either upstream phase timestamp, whether identified by the SSE event field or JSON payload type. This exclusion MUST preserve the payload classification and downstream forwarding behavior. Original observation eligibility MUST survive normalization. An observed first token MUST NOT bypass a pending upstream phase observation on the next eligible frame. A pending created timestamp MUST follow the JSON payload type even when its SSE header differs. Capturing these values MUST preserve existing lazy/verbatim SSE forwarding and the existing persistence/export owner.
+
 #### Scenario: HTTP bridge request records phase timing
 - **WHEN** a visible HTTP bridge request waits for session response-create admission and then receives upstream `response.created`
 - **THEN** the request log includes integer millisecond timing for response-create gate wait and upstream response-created latency
@@ -467,6 +471,43 @@ The proxy MUST persist nullable low-cardinality request-log fields for TTFT phas
 #### Scenario: First upstream event is distinct from first token
 - **WHEN** the upstream bridge reader receives an upstream event before text delta output
 - **THEN** the request log can record first upstream event latency separately from first downstream token latency
+
+#### Scenario: HTTP created precedes content
+- **WHEN** an HTTP attempt observes an upstream data event, `response.created`, and first token-bearing output at distinct controlled times
+- **THEN** the persisted first-event, created and first-token fields retain those distinct offsets from the existing attempt anchor
+- **AND** existing queue and total latency semantics are unchanged
+
+#### Scenario: Missing and immediate HTTP phases remain distinguishable
+- **WHEN** an HTTP attempt observes an event at its timing origin but never observes `response.created`
+- **THEN** first-upstream-event latency is zero and response-created latency is null
+- **AND** no terminal event or TTFT fallback invents a created timestamp
+
+#### Scenario: HTTP timing preserves the token fast path
+- **WHEN** later SSE token events qualify for existing verbatim relay
+- **THEN** phase timing preserves lazy parsing when the frame cannot contain a pending lifecycle observation
+- **AND** observing a possible pending lifecycle payload does not change its existing relay decision or re-serialize it
+- **AND** the downstream event bytes and existing TTFT classification remain unchanged
+
+#### Scenario: HTTP keepalives do not establish phase timestamps
+- **WHEN** an HTTP attempt receives a keepalive identified only by its SSE event field before a real response event
+- **THEN** persisted and exported phase timings reflect the real response event rather than the keepalive
+- **AND** equivalent supported SSE field ordering, optional field-value space, and line boundaries preserve this exclusion
+
+#### Scenario: HTTP timing remains pending after a token-bearing keepalive
+- **WHEN** a header-identified keepalive has a token-bearing payload and is followed by an eligible token frame
+- **THEN** first-upstream timing records the eligible token frame independently of the preserved TTFT
+- **AND** later qualifying token frames retain lazy verbatim relay
+
+#### Scenario: Normalization preserves excluded upstream provenance
+- **WHEN** normalization rewrites a header- or payload-identified keepalive into an error event
+- **THEN** neither upstream phase is established by that rewritten keepalive
+- **AND** a genuine upstream error still establishes first-upstream timing
+
+#### Scenario: Created payload differs from its relay header
+- **WHEN** first token and first upstream timing are settled and a later canonical token-header frame has a `response.created` JSON payload
+- **THEN** the pending created timestamp records that frame
+- **AND** equivalent escaped JSON keys or values preserve that observation and the original relay decision
+
 
 ### Requirement: Codex prewarm canary outcomes are observable
 
@@ -1209,15 +1250,8 @@ text. A match MUST NOT consume CR or LF or any text from a following line.
 Unterminated JSON secret values MUST be redacted through the end of the
 current line. A Bearer credential MUST treat a glued `:` tail on the same
 line as credential material. Same-line comma and ampersand separators MUST
-keep their existing truncation behavior for keyed values and for
-authorization values whose Bearer or Basic token is redacted by the token
-patterns. Whether a value qualifies MUST be decided from the value as it
-arrived, before the token patterns run. Every other authorization value,
-including one whose scheme is not Bearer or Basic, one that only begins with
-`Bearer` or `Basic` without a token, one that arrives already reading
-`Bearer [REDACTED]` or `Basic [REDACTED]`, and one whose key is followed by a
-closing double quote before the separator, MUST be redacted through the end of
-the current line. Records below WARNING MUST still skip these keyed patterns.
+keep their existing truncation behavior. Records below WARNING MUST still
+skip these keyed patterns.
 
 #### Scenario: Authorization does not swallow the next traceback line
 
@@ -1257,53 +1291,6 @@ the current line. Records below WARNING MUST still skip these keyed patterns.
 - **WHEN** secret-pattern redaction is applied once and then again
 - **THEN** the terminator bytes and line count are unchanged
 - **AND** the second pass equals the first
-
-#### Scenario: Digest auth-param list is redacted through end of line
-
-- **GIVEN** a WARNING or higher record contains
-  `Authorization: Digest username="svc", realm="api", nonce="n1", response="6629fae4"`
-- **WHEN** the text or JSON formatter renders the record
-- **THEN** the rendered text contains `Authorization: [REDACTED]`
-- **AND** neither `realm=` nor `response=` nor `6629fae4` appears
-
-#### Scenario: AWS SigV4 auth-param list is redacted through end of line
-
-- **GIVEN** a WARNING or higher record contains
-  `Authorization: AWS4-HMAC-SHA256 Credential=AKID/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f7`
-- **WHEN** the text or JSON formatter renders the record
-- **THEN** the rendered text contains `Authorization: [REDACTED]`
-- **AND** neither `Signature=` nor `fe5f80f7` appears
-
-#### Scenario: Quoted authorization key with a Digest value is redacted
-
-- **GIVEN** a WARNING or higher record contains
-  `{"authorization": Digest username="public", malformed, response="QA_SECRET"}`
-- **WHEN** the text or JSON formatter renders the record
-- **THEN** the rendered text contains `{"authorization": [REDACTED]`
-- **AND** `QA_SECRET` does not appear
-
-#### Scenario: Basic credential keeps the comma bound
-
-- **GIVEN** a WARNING or higher record contains
-  `Authorization: Basic dXNlcjpwYXNz, status=failed`
-- **WHEN** the text formatter renders the record
-- **THEN** the rendered text contains `Authorization: [REDACTED], status=failed`
-
-#### Scenario: Malformed Bearer value fails closed
-
-- **GIVEN** a WARNING or higher record contains
-  `Authorization: Bearer-x a, response=SECRET`
-- **WHEN** the text formatter renders the record
-- **THEN** the rendered text contains `Authorization: [REDACTED]`
-- **AND** neither `response=` nor `SECRET` appears
-
-#### Scenario: A value that arrives already redacted fails closed
-
-- **GIVEN** a WARNING or higher record contains
-  `Authorization: Bearer [REDACTED], response=SECRET`
-- **WHEN** the text formatter renders the record
-- **THEN** the rendered text contains `Authorization: [REDACTED]`
-- **AND** neither `response=` nor `SECRET` appears
 
 ### Requirement: Upstream reasoning-replay rejections are counted
 
@@ -1446,94 +1433,75 @@ The system MUST provide a single migration head when the published affinity hist
 - **WHEN** only the merge revision is downgraded and then upgraded again
 - **THEN** both parent histories MUST remain applied and all schema and data MUST be preserved
 - **AND** the earlier credential projection MUST NOT run again
+### Requirement: Drain status distinguishes request-persistence ownership
 
-### Requirement: Request logs persist the effective client reasoning effort
+The loopback drain status MUST expose tracked request persistence separately from bridge activity as `checks.request_persistence_state` and, when known, `checks.request_persistence_pending`. A zero count MUST report `drained` and a positive count MUST report `pending`. The count MUST be a nonnegative decimal string without task names, IDs or content. Missing, invalid or unsupported observations MUST report `unknown` and omit the count.
 
-For Responses, compact Responses, and WebSocket Responses request-log rows, the
-proxy MUST persist on `request_logs.reasoning_effort` the effort the request
-pipeline configured, not the raw request-level field. The configured effort is
-the last `configuration_update` input item that carries a non-blank
-`reasoning.effort` when one is present; otherwise the effort selected by a
-supported model alias; otherwise the request-level `reasoning.effort`. When an
-API-key policy fixed the effort, the fixed value is the configured value.
+#### Scenario: HTTP response ends before reservation settlement
 
-Persisted values MUST use the wire-safe form the upstream payload received:
-`ultra` is recorded as `max`, and an effort the upstream rejects (currently
-`minimal`) is recorded as the fallback value. This keeps new rows comparable
-with rows written before the item form existed. When no configured effort is
-recorded, the request-level value is persisted unchanged.
+- **GIVEN** an admitted native HTTP Responses stream has transferred a real reservation to tracked settlement
+- **AND** its response scope and bridge pending queue are empty
+- **WHEN** the finalizer remains unfinished
+- **THEN** drain status reports pending request persistence
+- **AND** existing global and bridge counters retain their established meanings
 
-#### Scenario: Mid-conversation update is the logged effort
+#### Scenario: Registered follow-up work retains ownership
 
-- **WHEN** a Responses request keeps `reasoning.effort: "none"` at request level
-  and carries `{"type": "configuration_update", "reasoning": {"effort": "high"}}`
-- **THEN** the persisted request-log row stores `reasoning_effort = "high"`
+- **GIVEN** tracked settlement completion schedules an owned fallback or retry
+- **AND** completion callbacks have not yet finished transferring ownership
+- **WHEN** drain status observes that handoff
+- **THEN** it does not report drained between the original task and its follow-up owner
+- **AND** it reports drained only after no classified request-persistence ownership remains
 
-#### Scenario: Last update wins
+#### Scenario: Observation is unavailable
 
-- **WHEN** a request carries configuration updates for `low` and then `medium`
-- **THEN** the persisted request-log row stores `reasoning_effort = "medium"`
+- **WHEN** request-persistence ownership cannot be observed reliably
+- **THEN** drain status reports unknown rather than a zero pending count or drained state
 
-#### Scenario: Enforced effort is the logged effort
+### Requirement: Persistence observation preserves execution semantics
 
-- **GIVEN** an API key with an enforced reasoning effort
-- **WHEN** a Responses request carries a different client effort or a
-  configuration update item
-- **THEN** the persisted request-log row stores the enforced effort
-- **AND** the upstream payload carries the same enforced effort
+Drain-status observation MUST NOT await persistence completion, cancel work, change admission state, start database operations, or emit a shutdown-timeout warning for ordinary pending work. It MUST preserve the existing detached-settlement and HTTP bridge cleanup-count contracts.
 
-#### Scenario: Requests without updates keep the request-level value
+#### Scenario: Repeated observation during slow settlement
 
-- **WHEN** a Responses request carries no configuration update item and no
-  effort-bearing alias
-- **THEN** the persisted request-log row stores the request-level effort
-  unchanged
+- **GIVEN** a reservation finalizer remains held beyond the operator's observation interval
+- **WHEN** drain status is polled repeatedly
+- **THEN** the finalizer remains owned and uncancelled
+- **AND** observation remains bounded
+- **AND** clearing reversible drain permits the admitted request and settlement to complete exactly once
 
-#### Scenario: Client-plane aliases are logged in wire form
+### Requirement: Optional source metrics cannot interrupt valid forwarding
 
-- **WHEN** the configured effort is `ultra`
-- **THEN** the persisted request-log row stores `reasoning_effort = "max"`
+Source usage parsing MUST preserve reported nonnegative integer reasoning tokens and reject boolean or database-integer-out-of-range token values. Missing reasoning details MUST remain unknown. Optional timing parsing MUST reject non-finite, negative, boolean, overflowing and database-integer-out-of-range values, including overflow when adding individually finite timings, without interrupting an otherwise valid upstream response. Streamed usage/metrics MUST parse complete SSE events, combining multiple data lines and preserving framing across chunk-split CRLF boundaries. Forwarded bytes MUST remain unchanged.
 
-### Requirement: The metrics server does not reconfigure process logging
+#### Scenario: Overflowing timing sum is ignored
 
-When metrics are enabled, starting the in-process Prometheus metrics server
-MUST NOT change the level, handlers, or formatters of any logger configured
-by the server command. Main-server access lines MUST keep being written with
-codex-lb's redacting formatters after the metrics server starts. Requests to
-the metrics endpoint MAY appear in the same access log.
+- **GIVEN** individually finite source TTFT and generation timing whose sum overflows
+- **WHEN** the response is parsed
+- **THEN** optional timing remains absent and response forwarding completes normally
 
-#### Scenario: Access logging survives metrics startup
+#### Scenario: Multi-line usage event split at CRLF
 
-- **GIVEN** metrics are enabled
-- **WHEN** a client requests `GET /health` after the metrics server has started
-- **THEN** the access line for that request is written
-- **AND** credentials in the request target are redacted in that line
+- **GIVEN** a valid SSE usage/metrics event contains several data lines and a network chunk ends between CR and LF
+- **WHEN** stream parsing completes
+- **THEN** usage, reasoning and timing match the equivalent single-chunk event
 
-#### Scenario: Metrics scrapes are access-logged
+#### Scenario: Unrepresentable source token count
 
-- **GIVEN** metrics are enabled
-- **WHEN** a client requests `GET /metrics` on the metrics port
-- **THEN** the access log may contain a line for that request
+- **GIVEN** an upstream reports an input or output token count outside the request-log database integer range
+- **WHEN** usage is parsed
+- **THEN** that usage is treated as unavailable rather than causing request-log persistence to overflow
+- **AND** the existing fail-closed behavior for API-key limits requiring usage is preserved
 
-### Requirement: Full-history WebSocket recovery attempts are correlatable
+#### Scenario: Unrepresentable source reasoning token count
 
-When an anchored WebSocket request installs a retained full-history body for recovery, the service SHALL emit one `websocket_full_history_replay` warning marked `stage=prepared`. It SHALL include the request id, hashed conversation/session/previous-response/owner identifiers, input-item count, and replay state. The event SHALL NOT contain input text, credentials, or raw continuity identifiers. Ordinary incremental continuations SHALL NOT emit this event.
+- **GIVEN** an upstream reports valid input and output counts but a reasoning count outside the request-log database integer range
+- **WHEN** usage is parsed
+- **THEN** reasoning tokens remain unknown and the valid usage is retained
 
-#### Scenario: Quota recovery emits a bounded diagnostic
+#### Scenario: A later source event reports invalid usage
 
-- **GIVEN** an unavailable owner requires safe recovery through a retained original body
-- **WHEN** the proxy removes its inserted anchor and prepares the full-history body
-- **THEN** one warning identifies the recovery request and its hashed conversation
-- **AND** the preparation event does not claim that upstream dispatch or completion succeeded
-
-#### Scenario: Subsequent incremental messages do not repeat recovery warnings
-
-- **GIVEN** full-history recovery succeeded on a replacement account
-- **WHEN** later messages continue from that account's responses
-- **THEN** those messages emit no full-history replay warning
-
-#### Scenario: Rejected recovery does not claim full-history preparation
-
-- **GIVEN** account-owned or incomplete context prevents installing a fresh body
-- **WHEN** the request retains its required owner
-- **THEN** no full-history replay warning is emitted
+- **GIVEN** a previous streamed event reports valid usage
+- **WHEN** a later event's usage object fails validation
+- **THEN** the earlier snapshot is cleared and settlement uses the existing unavailable-usage behavior unless a newer event provides valid usage
+- **AND** an event with no usage object leaves the current snapshot unchanged

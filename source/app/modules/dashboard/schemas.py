@@ -6,6 +6,7 @@ from typing import List, Literal
 from pydantic import Field
 
 from app.modules.accounts.schemas import AccountSummary
+from app.modules.read_snapshots.schemas import ReadSnapshotMetadata
 from app.modules.shared.schemas import DashboardModel
 from app.modules.usage.schemas import MetricsTrends, UsageWindow, UsageWindowResponse
 
@@ -130,29 +131,30 @@ class WeeklyCreditPaceResponse(DashboardModel):
     confidence: WeeklyCreditPaceConfidence = "low"
 
 
-class DashboardThroughput(DashboardModel):
-    bucket_start: datetime
-    model: str
-    reasoning_effort: str | None
-    plan_type: str
-    average_tokens_per_second: float
-    sample_count: int
-
-
 class DashboardOverviewResponse(DashboardModel):
+    snapshot: ReadSnapshotMetadata | None = None
     last_sync_at: datetime | None = None
     timeframe: DashboardOverviewTimeframe
     accounts: List[AccountSummary] = Field(default_factory=list)
     summary: DashboardOverviewSummary
     windows: DashboardUsageWindows
     trends: MetricsTrends
-    throughput: List[DashboardThroughput] = Field(default_factory=list)
     depletion_primary: DepletionResponse | None = None
     depletion_secondary: DepletionResponse | None = None
     weekly_credit_pace: WeeklyCreditPaceResponse | None = None
 
 
 class DashboardProjectionsResponse(DashboardModel):
+    snapshot: ReadSnapshotMetadata | None = None
     depletion_primary: DepletionResponse | None = None
     depletion_secondary: DepletionResponse | None = None
     weekly_credit_pace: WeeklyCreditPaceResponse | None = None
+
+
+class DashboardRequestActivityDay(DashboardModel):
+    date: str
+    requests: int = Field(ge=0)
+
+
+class DashboardRequestActivityResponse(DashboardModel):
+    days: list[DashboardRequestActivityDay] = Field(default_factory=list)

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.core.usage.credit_pricing import CREDIT_SCALE
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountStatus, ApiKeyLimit, LimitType, LimitWindow, UsageHistory
 from app.db.session import SessionLocal
@@ -603,8 +604,8 @@ async def test_v1_usage_returns_api_key_and_upstream_credit_limits_separately(as
                     api_key_id=key_id,
                     limit_type=LimitType.CREDITS,
                     limit_window=LimitWindow.FIVE_HOURS,
-                    max_value=60,
-                    current_value=999,
+                    max_value=60 * CREDIT_SCALE,
+                    current_value=999 * CREDIT_SCALE,
                     model_filter=None,
                     reset_at=now + timedelta(hours=5),
                 ),
@@ -612,8 +613,8 @@ async def test_v1_usage_returns_api_key_and_upstream_credit_limits_separately(as
                     api_key_id=key_id,
                     limit_type=LimitType.CREDITS,
                     limit_window=LimitWindow.SEVEN_DAYS,
-                    max_value=1000,
-                    current_value=10,
+                    max_value=1000 * CREDIT_SCALE,
+                    current_value=10 * CREDIT_SCALE,
                     model_filter=None,
                     reset_at=now + timedelta(days=7),
                 ),
@@ -629,7 +630,7 @@ async def test_v1_usage_returns_api_key_and_upstream_credit_limits_separately(as
             "limit_type": "credits",
             "limit_window": "5h",
             "max_value": 60,
-            "current_value": 60,
+            "current_value": 999,
             "remaining_value": 0,
             "model_filter": None,
             "reset_at": payload["limits"][0]["reset_at"],
@@ -744,8 +745,8 @@ async def test_v1_usage_falls_back_to_raw_credit_limits_when_aggregate_reset_is_
                     api_key_id=key_id,
                     limit_type=LimitType.CREDITS,
                     limit_window=LimitWindow.FIVE_HOURS,
-                    max_value=60,
-                    current_value=12,
+                    max_value=60 * CREDIT_SCALE,
+                    current_value=12 * CREDIT_SCALE,
                     model_filter=None,
                     reset_at=primary_reset,
                 ),
@@ -753,8 +754,8 @@ async def test_v1_usage_falls_back_to_raw_credit_limits_when_aggregate_reset_is_
                     api_key_id=key_id,
                     limit_type=LimitType.CREDITS,
                     limit_window=LimitWindow.SEVEN_DAYS,
-                    max_value=1000,
-                    current_value=250,
+                    max_value=1000 * CREDIT_SCALE,
+                    current_value=250 * CREDIT_SCALE,
                     model_filter=None,
                     reset_at=secondary_reset,
                 ),
@@ -824,3 +825,47 @@ async def test_v1_usage_ignores_paused_and_deactivated_accounts_in_aggregate_cre
         },
     ]
     assert payload["limits"] == payload["upstream_limits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weekly_slot", ["primary", "secondary"])
+@pytest.mark.parametrize(
+    ("monthly_lead_seconds", "expected_windows"),
+    [
+        (6, {"monthly"}),
+        (0, {"7d", "monthly"}),
+        (-6, {"7d"}),
+    ],
+)
+async def test_upstream_limits_follow_current_free_windows(
+    async_client, weekly_slot, monthly_lead_seconds, expected_windows
+):
+    _, plain_key = await _create_api_key(name="free-changing-usage")
+    now = utcnow() - timedelta(minutes=1)
+    account = Account(
+        id="free-changing-windows",
+        email="changing@example.com",
+        plan_type="free",
+        access_token_encrypted=b"a",
+        refresh_token_encrypted=b"b",
+        id_token_encrypted=b"c",
+        last_refresh=now,
+    )
+    async with SessionLocal() as session:
+        session.add(account)
+        for window, minutes, offset in [(weekly_slot, 10080, 0), ("monthly", 43200, monthly_lead_seconds)]:
+            session.add(
+                UsageHistory(
+                    account_id=account.id,
+                    window=window,
+                    window_minutes=minutes,
+                    recorded_at=now + timedelta(seconds=offset),
+                    used_percent=35,
+                    reset_at=naive_utc_to_epoch(now + timedelta(days=3)),
+                )
+            )
+        await session.commit()
+
+    response = await async_client.get("/v1/usage", headers={"Authorization": f"Bearer {plain_key}"})
+    assert response.status_code == 200
+    assert {limit["limit_window"] for limit in response.json()["upstream_limits"]} == expected_windows

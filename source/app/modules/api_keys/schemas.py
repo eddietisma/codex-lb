@@ -4,10 +4,12 @@ from datetime import datetime
 
 from pydantic import Field
 
+from app.modules.api_keys.pool_share import PoolShare
 from app.modules.shared.schemas import DashboardModel
 
 
 class LimitRuleCreate(DashboardModel):
+    pool_share: PoolShare | None = None
     limit_type: str = Field(pattern=r"^(total_tokens|input_tokens|output_tokens|cost_usd|credits)$")
     limit_window: str = Field(pattern=r"^(daily|weekly|monthly|5h|7d)$")
     max_value: int = Field(ge=1)
@@ -15,6 +17,7 @@ class LimitRuleCreate(DashboardModel):
 
 
 class LimitRuleResponse(DashboardModel):
+    pool_share: PoolShare | None = Field(default=None, exclude_if=lambda value: value is None)
     id: int
     limit_type: str
     limit_window: str
@@ -28,9 +31,10 @@ class ApiKeyCreateRequest(DashboardModel):
     name: str = Field(min_length=1, max_length=128)
     allowed_models: list[str] | None = None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(
-        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$"
     )
     allowed_reasoning_efforts: list[str] | None = None
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|(ultra)?fast)$")
@@ -49,9 +53,10 @@ class ApiKeyUpdateRequest(DashboardModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     allowed_models: list[str] | None = None
     apply_to_codex_model: bool | None = None
+    auto_enable_astra_notes: bool | None = None
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(
-        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$"
     )
     allowed_reasoning_efforts: list[str] | None = None
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|(ultra)?fast)$")
@@ -81,6 +86,7 @@ class ApiKeyResponse(DashboardModel):
     key_prefix: str
     allowed_models: list[str] | None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     enforced_model: str | None
     enforced_reasoning_effort: str | None
     allowed_reasoning_efforts: list[str] | None

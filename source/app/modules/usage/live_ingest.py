@@ -5,10 +5,12 @@ import logging
 import time
 import weakref
 from dataclasses import dataclass
+from datetime import datetime
 
 from app.core import usage as usage_core
 from app.core.usage.live_hub import register_live_usage_publisher
 from app.core.usage.live_snapshots import LiveRateLimitSnapshot, LiveUsageWindow
+from app.core.utils.time import utcnow
 from app.db.session import get_background_session
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.rate_limit_cache import get_rate_limit_headers_cache
@@ -68,18 +70,20 @@ def _enroll_owned_task(task: asyncio.Task[None]) -> None:
     task.add_done_callback(_record_owned_task_result)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _QueuedSnapshot:
     account_id: str | None
     chatgpt_account_id: str | None
     snapshot: LiveRateLimitSnapshot
+    recorded_at: datetime
 
 
-def _fingerprint(snapshot: LiveRateLimitSnapshot) -> tuple[object, ...]:
+def _fingerprint(snapshot: LiveRateLimitSnapshot, *, exact_usage: bool) -> tuple[object, ...]:
     def window_key(window: LiveUsageWindow | None) -> tuple[object, ...] | None:
         if window is None:
             return None
-        return (round(window.used_percent, 2), window.window_minutes, window.reset_at)
+        used_percent = window.used_percent if exact_usage else round(window.used_percent, 2)
+        return (used_percent, window.window_minutes, window.reset_at)
 
     return (
         window_key(snapshot.primary),
@@ -105,8 +109,9 @@ class LiveUsageIngestor:
         write_min_interval_seconds: float,
     ) -> None:
         self._queue: asyncio.Queue[_QueuedSnapshot] = asyncio.Queue(maxsize=max(1, queue_size))
+        self._queue_tail: _QueuedSnapshot | None = None
         self._write_min_interval_seconds = write_min_interval_seconds
-        self._last_write: dict[str, tuple[tuple[object, ...], float]] = {}
+        self._last_write: dict[str, tuple[LiveRateLimitSnapshot, float, datetime]] = {}
         self._consumer: asyncio.Task[None] | None = None
         self._dropped = 0
         self._last_cache_invalidation = 0.0
@@ -119,12 +124,25 @@ class LiveUsageIngestor:
         account_id: str | None = None,
         chatgpt_account_id: str | None = None,
     ) -> None:
-        item = _QueuedSnapshot(account_id=account_id, chatgpt_account_id=chatgpt_account_id, snapshot=snapshot)
-        if account_id is not None and self._should_skip(account_id, snapshot):
-            return
+        # Capture before queueing: delayed settlement must not supersede a newer poll.
+        item = _QueuedSnapshot(
+            account_id=account_id, chatgpt_account_id=chatgpt_account_id, snapshot=snapshot, recorded_at=utcnow()
+        )
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
+            tail = self._queue_tail
+            # A full FIFO still contains its last enqueue. Keep the newest
+            # observation of identical tail samples without evicting another owner.
+            if (
+                self._write_min_interval_seconds > 0
+                and tail is not None
+                and tail.account_id == account_id
+                and tail.chatgpt_account_id == chatgpt_account_id
+                and tail.snapshot == snapshot
+            ):
+                tail.recorded_at = item.recorded_at
+                return
             try:
                 self._queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -135,7 +153,8 @@ class LiveUsageIngestor:
             try:
                 self._queue.put_nowait(item)
             except asyncio.QueueFull:
-                pass
+                return
+        self._queue_tail = item
 
     def start(self) -> None:
         if self._consumer is None or self._consumer.done():
@@ -159,14 +178,20 @@ class LiveUsageIngestor:
                 except asyncio.CancelledError:
                     pass
 
-    def _should_skip(self, account_id: str, snapshot: LiveRateLimitSnapshot) -> bool:
+    def _coalesce_since(
+        self, account_id: str, snapshot: LiveRateLimitSnapshot, *, exact_usage: bool
+    ) -> datetime | None:
+        # An enabled usage policy compares exact percentages so a change that
+        # crosses a fractional cap is never coalesced away.
         last = self._last_write.get(account_id)
         if last is None:
-            return False
-        fingerprint, written_at = last
-        if fingerprint != _fingerprint(snapshot):
-            return False
-        return time.monotonic() - written_at < self._write_min_interval_seconds
+            return None
+        previous_snapshot, written_at, observed_at = last
+        if _fingerprint(previous_snapshot, exact_usage=exact_usage) != _fingerprint(snapshot, exact_usage=exact_usage):
+            return None
+        if time.monotonic() - written_at >= self._write_min_interval_seconds:
+            return None
+        return observed_at
 
     async def _run(self) -> None:
         while True:
@@ -189,14 +214,14 @@ class LiveUsageIngestor:
         secondary = snapshot.secondary
         monthly: LiveUsageWindow | None = None
         # Mirror the poller's write-time normalization: a lone primary window
-        # with the monthly duration is the monthly-only free-plan shape and
+        # with a monthly duration is a monthly-only quota shape and
         # belongs in the monthly slot, not the primary one.
         if (
             primary is not None
-            and secondary is None
-            and primary.window_minutes == usage_core.DEFAULT_WINDOW_MINUTES_MONTHLY
+            and (secondary is None or secondary.window_minutes == 0)
+            and usage_core.is_monthly_window_minutes(primary.window_minutes)
         ):
-            monthly, primary = primary, None
+            monthly, primary, secondary = primary, None, None
         windows: list[UsageWindowWrite] = []
         if primary is not None:
             windows.append(
@@ -204,6 +229,7 @@ class LiveUsageIngestor:
                     window="primary",
                     used_percent=float(primary.used_percent),
                     reset_at=primary.reset_at,
+                    reset_at_is_absolute=primary.reset_at is not None,
                     window_minutes=primary.window_minutes,
                     credits_has=snapshot.credits_has,
                     credits_unlimited=snapshot.credits_unlimited,
@@ -219,6 +245,7 @@ class LiveUsageIngestor:
                     window="secondary",
                     used_percent=float(secondary.used_percent),
                     reset_at=secondary.reset_at,
+                    reset_at_is_absolute=secondary.reset_at is not None,
                     window_minutes=secondary.window_minutes,
                     credits_has=snapshot.credits_has if secondary_carries_credits else None,
                     credits_unlimited=snapshot.credits_unlimited if secondary_carries_credits else None,
@@ -231,6 +258,7 @@ class LiveUsageIngestor:
                     window="monthly",
                     used_percent=float(monthly.used_percent),
                     reset_at=monthly.reset_at,
+                    reset_at_is_absolute=monthly.reset_at is not None,
                     window_minutes=monthly.window_minutes,
                     credits_has=snapshot.credits_has,
                     credits_unlimited=snapshot.credits_unlimited,
@@ -239,23 +267,29 @@ class LiveUsageIngestor:
             )
 
         async with get_background_session() as session:
-            account_id = await UsageRepository(session).settle_live_account_snapshot(
+            settlement = await UsageRepository(session).settle_live_account_snapshot(
                 account_id=item.account_id,
                 chatgpt_account_id=item.chatgpt_account_id,
                 windows=windows,
-                should_skip=lambda resolved: self._should_skip(resolved, snapshot),
+                recorded_at=item.recorded_at,
+                exact_coalesce_since=lambda resolved, usage_limit_enabled: self._coalesce_since(
+                    resolved, snapshot, exact_usage=usage_limit_enabled
+                ),
             )
-        if account_id is None:
+        if settlement is None:
             return
-        self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic())
+        self._last_write[settlement.account_id] = (snapshot, time.monotonic(), item.recorded_at)
+        if settlement.usage_limit_enabled:
+            # Hard policy admission must observe committed telemetry before
+            # the ordinary selection/header refresh throttle expires.
+            get_account_selection_cache().invalidate()
         await self._invalidate_caches_throttled()
 
     async def _invalidate_caches_throttled(self) -> None:
         # Invalidations are throttled, but every write must still be covered:
         # a write inside the throttle window schedules one trailing
-        # invalidation at window expiry, so cached selection inputs and
-        # downstream x-codex-* headers are stale for at most the throttle
-        # interval rather than the header cache TTL.
+        # invalidation at window expiry, so selection and header caches lag a
+        # committed observation by at most this fixed bound.
         now = time.monotonic()
         remaining = _CACHE_INVALIDATION_MIN_INTERVAL_SECONDS - (now - self._last_cache_invalidation)
         if remaining <= 0:

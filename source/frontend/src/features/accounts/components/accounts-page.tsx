@@ -8,20 +8,26 @@ import { LoadingOverlay } from "@/components/layout/loading-overlay";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useDialogState } from "@/hooks/use-dialog-state";
 import { AccountDetail } from "@/features/accounts/components/account-detail";
+import { AccountTestDialog } from "@/features/accounts/components/account-test-dialog";
+import { AccountRoutingObservation } from "@/features/accounts/components/account-routing-observation";
 import { AccountList } from "@/features/accounts/components/account-list";
 import { AccountsSkeleton } from "@/features/accounts/components/accounts-skeleton";
 import { ImportDialog } from "@/features/accounts/components/import-dialog";
+import { RedeemAllResetCreditsDialog } from "@/features/accounts/components/redeem-all-reset-credits-dialog";
 import { ResetCreditConfirmDialog } from "@/features/accounts/components/reset-credit-confirm-dialog";
 import { AuthExportDialog } from "@/features/accounts/components/auth-export-dialog";
+import { ExportAccountBundleDialog, ImportAccountBundleDialog } from "@/features/accounts/components/account-bundle-dialogs";
 import {
   useAccounts,
   useAccountUsageResetCredits,
 } from "@/features/accounts/hooks/use-accounts";
 import {
+  ACCOUNT_SORT_OPTIONS,
   DEFAULT_ACCOUNT_SORT_MODE,
   sortAccountsForDisplay,
   type AccountSortMode,
 } from "@/features/accounts/sorting";
+import { getRedeemAllTargets, type RedeemAllTarget } from "@/features/accounts/redeem-all";
 import { useOauth } from "@/features/accounts/hooks/use-oauth";
 import { useSettings, useUpstreamProxyAdmin } from "@/features/settings/hooks/use-settings";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
@@ -35,10 +41,29 @@ const OauthDialog = lazy(() =>
   })),
 );
 
+const ACCOUNT_SORT_STORAGE_KEY = "codex-lb-account-sort";
+
+function readAccountSortMode(): AccountSortMode {
+  try {
+    const savedMode = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY);
+    return ACCOUNT_SORT_OPTIONS.find((option) => option.value === savedMode)?.value ?? DEFAULT_ACCOUNT_SORT_MODE;
+  } catch {
+    return DEFAULT_ACCOUNT_SORT_MODE;
+  }
+}
+
 export function AccountsPage() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(DEFAULT_ACCOUNT_SORT_MODE);
+  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(readAccountSortMode);
+  const changeAccountSortMode = (mode: AccountSortMode) => {
+    setAccountSortMode(mode);
+    try {
+      localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, mode);
+    } catch {
+      // Sorting still works when browser storage is unavailable.
+    }
+  };
   const [oauthAccountId, setOauthAccountId] = useState<string | null>(null);
   const {
     accountsQuery,
@@ -46,13 +71,17 @@ export function AccountsPage() {
     pauseMutation,
     resumeMutation,
     setAliasMutation,
+    subscriptionInfoMutation,
     probeMutation,
     usageResetMutation,
     limitWarmupMutation,
     updateMutation,
     deleteMutation,
     routingPolicyMutation,
+    usageLimitMutation,
     exportAuthMutation,
+    invalidateAccounts,
+    redeemAllResetCreditsMutation,
   } = useAccounts();
   const { settingsQuery } = useSettings();
   const canWrite = usePermission("accounts:write");
@@ -65,11 +94,15 @@ export function AccountsPage() {
   const oauth = useOauth();
 
   const importDialog = useDialogState();
+  const importBundleDialog = useDialogState();
+  const exportBundleDialog = useDialogState();
   const oauthDialog = useDialogState();
   const deleteDialog = useDialogState<string>();
   type ResetCreditDialogTarget = { accountId: string; availableResetCredits: number };
   const resetCreditDialog = useDialogState<ResetCreditDialogTarget>();
+  const redeemAllDialog = useDialogState<RedeemAllTarget[]>();
   const usageResetDialog = useDialogState<string>();
+  const probeDialog = useDialogState<string>();
   const exportDialog = useDialogState<AccountAuthExportResponse>();
   const [deleteHistory, setDeleteHistory] = useState(false);
 
@@ -77,6 +110,7 @@ export function AccountsPage() {
     () => accountsQuery.data ?? [],
     [accountsQuery.data],
   );
+  const redeemAllTargets = useMemo(() => getRedeemAllTargets(accounts), [accounts]);
   const showResetCreditBadges = settingsQuery.data?.showResetCreditBadges ?? true;
   const showResetCreditExpiryBadge = settingsQuery.data?.showResetCreditExpiryBadge ?? true;
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
@@ -124,11 +158,13 @@ export function AccountsPage() {
     pauseMutation.isPending ||
     resumeMutation.isPending ||
     setAliasMutation.isPending ||
+    subscriptionInfoMutation.isPending ||
     probeMutation.isPending ||
     usageResetMutation.isPending ||
     limitWarmupMutation.isPending ||
     deleteMutation.isPending ||
     routingPolicyMutation.isPending ||
+    usageLimitMutation.isPending ||
     exportAuthMutation.isPending ||
     updateMutation.isPending ||
     accountBindingMutation.isPending ||
@@ -144,8 +180,10 @@ export function AccountsPage() {
     getErrorMessageOrNull(limitWarmupMutation.error) ||
     getErrorMessageOrNull(deleteMutation.error) ||
     getErrorMessageOrNull(routingPolicyMutation.error) ||
+    getErrorMessageOrNull(usageLimitMutation.error) ||
     getErrorMessageOrNull(exportAuthMutation.error) ||
     getErrorMessageOrNull(updateMutation.error) ||
+    getErrorMessageOrNull(accountsQuery.error) ||
     getErrorMessageOrNull(settingsQuery.error) ||
     getErrorMessageOrNull(upstreamProxyQuery.error) ||
     getErrorMessageOrNull(accountBindingMutation.error) ||
@@ -160,6 +198,17 @@ export function AccountsPage() {
           {t("accounts.page.subtitle")}
         </p>
       </div>
+
+      {settingsQuery.data ? (
+        <div className="space-y-1 rounded-lg border bg-muted/20 p-3 text-sm">
+          <p className="font-medium">{t("accounts.routing.title", { defaultValue: "Routing" })}: {settingsQuery.data.routingStrategy}
+            {selectedAccount ? ` · ${selectedAccount.routingPolicy ?? "normal"} · ${selectedAccount.status}` : ""}
+          </p>
+          <p className="text-xs text-muted-foreground">{t("accounts.routing.description", {
+            defaultValue: "Fill first concentrates traffic; burn first gives selected accounts priority; preserve holds capacity back. Sticky ownership, model/API-key restrictions, health and quota also affect selection. Pause stops new selection without deleting credentials. Inspect individual requests on Dashboard and soft mappings in Settings → Sticky sessions.",
+          })}</p>
+        </div>
+      ) : null}
 
       {mutationError ? (
         <AlertMessage variant="error">{mutationError}</AlertMessage>
@@ -185,9 +234,13 @@ export function AccountsPage() {
                 selectedAccountId={resolvedSelectedAccountId}
                 onSelect={handleSelectAccount}
                 sortMode={accountSortMode}
-                onSortModeChange={setAccountSortMode}
+                onSortModeChange={changeAccountSortMode}
                 showResetCreditBadges={showResetCreditBadges}
+                redeemAllAccountCount={redeemAllTargets.length}
+                onRedeemAllResetCredits={() => redeemAllDialog.show(redeemAllTargets)}
                 onOpenImport={() => importDialog.show()}
+                onOpenImportBundle={() => importBundleDialog.show()}
+                onOpenExportBundle={() => exportBundleDialog.show()}
                 onOpenOauth={() => {
                   setOauthAccountId(null);
                   oauthDialog.show();
@@ -204,8 +257,9 @@ export function AccountsPage() {
             readOnly={!canWrite}
             onPause={(accountId) => void pauseMutation.mutateAsync(accountId)}
             onResume={(accountId) => void resumeMutation.mutateAsync(accountId)}
-            onProbe={(accountId) => void probeMutation.mutateAsync({ accountId })}
+            onProbe={(accountId) => probeDialog.show(accountId)}
             onResetUsage={(accountId) => usageResetDialog.show(accountId)}
+            onSetSubscriptionInfo={(accountId, payload) => subscriptionInfoMutation.mutateAsync({ accountId, payload })}
             onSetAlias={(accountId, alias) =>
               setAliasMutation.mutateAsync({ accountId, alias })
             }
@@ -237,6 +291,9 @@ export function AccountsPage() {
                 routingPolicy,
               })
             }
+            onUsageLimitChange={(accountId, update) =>
+              usageLimitMutation.mutate({ accountId, update })
+            }
             onSecurityWorkAuthorizedChange={(accountId, enabled) =>
               void updateMutation.mutateAsync({
                 accountId,
@@ -255,6 +312,17 @@ export function AccountsPage() {
         </div>
       )}
 
+      {selectedAccount && canWrite ? <AccountRoutingObservation key={`routing-${selectedAccount.accountId}`} accountId={selectedAccount.accountId} /> : null}
+
+      <AccountTestDialog
+        key={probeDialog.data ?? "account-test"}
+        open={probeDialog.open}
+        onOpenChange={probeDialog.onOpenChange}
+        accountName={accounts.find((item) => item.accountId === probeDialog.data)?.displayName ?? ""}
+        busy={probeMutation.isPending}
+        onRun={(model) => probeMutation.mutateAsync({ accountId: probeDialog.data!, model, mode: "completion" })}
+      />
+
       <ImportDialog
         open={importDialog.open}
         busy={importMutation.isPending}
@@ -263,6 +331,18 @@ export function AccountsPage() {
         onImport={async (file) => {
           await importMutation.mutateAsync(file);
         }}
+      />
+
+      <ExportAccountBundleDialog
+        open={exportBundleDialog.open}
+        accounts={accounts}
+        onOpenChange={exportBundleDialog.onOpenChange}
+      />
+
+      <ImportAccountBundleDialog
+        open={importBundleDialog.open}
+        onOpenChange={importBundleDialog.onOpenChange}
+        onCommitted={() => invalidateAccounts?.() ?? accountsQuery.refetch().then(() => undefined)}
       />
 
       <Suspense fallback={null}>
@@ -300,6 +380,15 @@ export function AccountsPage() {
           accountId={resetCreditDialog.data.accountId}
           summaryAvailableCount={resetCreditDialog.data.availableResetCredits}
           onOpenChange={resetCreditDialog.onOpenChange}
+        />
+      ) : null}
+
+      {redeemAllDialog.data ? (
+        <RedeemAllResetCreditsDialog
+          open={redeemAllDialog.open}
+          targets={redeemAllDialog.data}
+          redeemAllMutation={redeemAllResetCreditsMutation}
+          onOpenChange={redeemAllDialog.onOpenChange}
         />
       ) : null}
 

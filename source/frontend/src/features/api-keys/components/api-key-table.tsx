@@ -45,14 +45,13 @@ function formatLimitSummary(limits: LimitRule[], t: ReturnType<typeof useTransla
     .map((l) => {
       const type = t(`apiKeys.limitTypes.${l.limitType}`, { defaultValue: LIMIT_TYPE_SHORT[l.limitType] });
       const isCost = l.limitType === "cost_usd";
-      const isCredits = l.limitType === "credits";
       const current = isCost
         ? `$${(l.currentValue / 1_000_000).toFixed(2)}`
         : formatCompactNumber(l.currentValue);
       const max = isCost
         ? `$${(l.maxValue / 1_000_000).toFixed(2)}`
         : formatCompactNumber(l.maxValue);
-      const suffix = isCost ? l.limitWindow : isCredits ? `${l.limitWindow}` : l.limitWindow;
+      const suffix = t(`apiKeys.limitWindows.${l.limitWindow}`);
       return `${type}: ${current}/${max} ${suffix}`;
     })
     .join(" | ");
@@ -132,17 +131,7 @@ export function ApiKeyTable({ keys, busy, onEdit, onDelete, onRegenerate }: ApiK
 
           return (
             <TableRow key={apiKey.id}>
-              <TableCell className="pl-4 font-medium whitespace-normal">
-                <div className="truncate">{apiKey.name}</div>
-                {apiKey.enforcedModel ? (
-                  <div className="mt-1 space-y-0.5 text-xs font-normal text-muted-foreground">
-                    <div>{t("apiKeys.form.enforcedModel")}</div>
-                    {apiKey.enforcedModel.split(",").map((rule) => (
-                      <div key={rule} className="break-all font-mono">{rule.trim()}</div>
-                    ))}
-                  </div>
-                ) : null}
-              </TableCell>
+              <TableCell className="pl-4 font-medium truncate">{apiKey.name}</TableCell>
               <TableCell className="truncate font-mono text-xs">{apiKey.keyPrefix}</TableCell>
               <TableCell className="truncate">{models}</TableCell>
               <TableCell className="truncate text-xs tabular-nums">{trafficClass}</TableCell>

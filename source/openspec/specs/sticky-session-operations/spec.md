@@ -3,9 +3,7 @@
 ## Purpose
 
 Define sticky-session operation contracts so durable sessions, dashboard affinity, and prompt-cache affinity stay distinct.
-
 ## Requirements
-
 ### Requirement: Sticky sessions are explicitly typed
 
 The system SHALL persist each sticky-session mapping with an explicit kind so durable Codex backend affinity, durable dashboard sticky-thread routing, and bounded prompt-cache affinity can be managed independently. Budget-pressure reallocation MUST apply only to mappings whose kind/source is soft. A raw or legacy `codex_session` mapping MUST remain owner-bound because it may represent explicit turn-state continuity; budget pressure MUST NOT delete or rebind it.
@@ -1605,60 +1603,35 @@ When a pre-visible upstream failure on the HTTP stream transport is a code-less 
 - **THEN** the failover decision is `failover_next`
 - **AND** the next selection excludes account A and, while another candidate exists, the burst cooldown steers it away from A as well
 
-### Requirement: Hard continuity owners remain selectable during transient backoff
+### Requirement: Operator may reassign only soft prompt-cache affinity
 
-Selection MUST admit the sole resolved hard continuity owner through transient error-backoff fallback when that owner otherwise passes eligibility checks. It MUST preserve the owner's error counters. Persisted unavailability, quota exhaustion, and cooldowns MUST retain their existing behavior. Ordinary multi-account selection MUST continue preferring eligible healthy accounts.
+The dashboard MUST expose each visible sticky mapping's stable account ID.
+An authenticated dashboard operator with write access MAY select a different
+account for a non-reserved `prompt_cache` mapping. Reassignment MUST compare
+the expected current account ID atomically and return a conflict if another
+writer changed or deleted it. Missing, deleting, paused, deactivated,
+rate-limited, quota-exceeded, or known-unroutable reauthentication targets MUST
+be rejected. A preserved target MUST be rejected as contrary to operator policy.
+The operation MUST reject other kinds and reserved ownership namespaces. It
+MUST NOT alter any hard continuation mapping, live bridge, credential, or
+in-flight request. Normal model, API-key, quota and ownership checks MUST still
+apply to the next request; this operation is a soft preference, not an override.
 
-#### Scenario: Active owner in transient backoff
+#### Scenario: Soft mapping moves to a selected account
 
-- **WHEN** an anchored request narrows selection to an otherwise eligible active owner in transient backoff
-- **THEN** selection admits that owner without clearing its error counters
+- **GIVEN** a non-reserved prompt-cache mapping owned by A
+- **WHEN** an operator selects eligible B with expected owner A
+- **THEN** the mapping is atomically updated to B
+- **AND** hard continuation ownership remains unchanged
 
-#### Scenario: Persistently unavailable owner
+#### Scenario: Concurrent owner change is preserved
 
-- **WHEN** a required owner is paused or otherwise fails persisted eligibility
-- **THEN** selection fails closed without selecting a sibling
+- **GIVEN** an operator viewed owner A but another request changed it to C
+- **WHEN** the operator attempts reassignment with expected owner A
+- **THEN** the API returns HTTP 409 and retains C
 
-### Requirement: Exhausted WebSocket owners recover through verified fresh history
+#### Scenario: Hard or unavailable selection is rejected
 
-When a previous-response owner has exhausted quota, native WebSocket selection MAY release a proxy-injected anchor and retry normal selection with the retained original account-neutral request. The body SHALL retain its original input. Quota recovery MUST NOT release a client-supplied anchor merely because its input passes a structural full-resend classifier.
+- **WHEN** reassignment targets a hard/reserved mapping or unavailable account
+- **THEN** the API rejects it without changing mappings or credentials
 
-#### Scenario: Exhausted owner fails before an upstream connection opens
-
-- **GIVEN** the client sent a complete request without a previous response identifier
-- **AND** the proxy retained that original account-neutral body before inserting an anchor
-- **WHEN** the inserted anchor's owner cannot serve the request because its quota is exhausted
-- **THEN** the proxy may retry the retained original body on another eligible account
-- **AND** the client receives no intermediate quota failure
-
-#### Scenario: Owner rejects a verified full resend before output
-
-- **GIVEN** the proxy inserted a previous response identifier into an originally unanchored request
-- **AND** the proxy retained the original account-neutral body
-- **WHEN** its owner rejects the request with quota exhaustion before a response becomes visible
-- **THEN** the proxy may replay that original body on another eligible account within the existing replay limit
-
-#### Scenario: Unknown client anchor has structurally self-contained partial history
-
-- **GIVEN** the client supplied a previous response identifier
-- **AND** its input contains multiple messages but omits earlier context
-- **WHEN** the previous-response owner exhausts quota
-- **THEN** the request remains owner-bound
-- **AND** the proxy does not treat the partial input as proof of complete history
-
-#### Scenario: Replacement pool is exhausted
-
-- **GIVEN** a safe retained original body cannot find an eligible replacement account
-- **WHEN** normal account selection reports exhausted quota
-- **THEN** recovery terminates through the existing selection failure path
-
-### Requirement: Quota recovery preserves ownership and request limits
-
-Fresh quota replay SHALL preserve explicit turn-state ownership, file ownership, raw legacy ownership, API-key account assignments, security requirements, request budgets, attempt bounds, and reservation lifecycles. The proxy SHALL NOT move delta-only continuations or retained bodies that are not account-neutral.
-
-#### Scenario: Account-owned or incomplete context stays on its owner
-
-- **GIVEN** a request has only delta history, an account-scoped file, or explicit turn-state ownership
-- **WHEN** its required owner exhausts quota
-- **THEN** the proxy preserves the required ownership
-- **AND** it does not send the request to another account

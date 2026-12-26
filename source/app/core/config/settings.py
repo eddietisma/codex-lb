@@ -26,6 +26,21 @@ from app.core.utils.proxy_env import outbound_proxy_env_configured
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[3]
+DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS = 900.0
+
+
+def inherited_compact_budget_seconds(lease_ttl_seconds: float) -> float:
+    return min(DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS, lease_ttl_seconds)
+
+
+def sqlite_temporary_directory_overrides() -> tuple[Path, ...]:
+    """Read SQLite's process-level temporary-directory overrides in precedence order.
+
+    These are library/POSIX conventions, not CODEX_LB settings. Read the actual
+    process environment so maintenance space checks follow SQLite, including
+    fallback when an override does not identify a writable directory.
+    """
+    return tuple(Path(value) for name in ("SQLITE_TMPDIR", "TMPDIR") if (value := os.environ.get(name)))
 
 
 def _resolve_env_files() -> tuple[Path, ...]:
@@ -232,7 +247,6 @@ DEFAULT_DATABASE_URL = f"sqlite+aiosqlite:///{DEFAULT_DB_PATH}"
 type StringListInput = str | list[str] | None
 type OptionalStringInput = str | None
 type ModelContextWindowOverridesInput = str | dict[str, int] | None
-type ModelRedirectsInput = str | dict[str, str] | None
 
 
 def _validate_context_window_entries(data: Mapping[str, object]) -> dict[str, int]:
@@ -327,7 +341,7 @@ class Settings(BaseSettings):
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_stream_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
-    compact_request_budget_seconds: float = Field(default=180.0, gt=0)
+    compact_request_budget_seconds: float = Field(default=DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
     stream_idle_timeout_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
@@ -348,6 +362,24 @@ class Settings(BaseSettings):
     # T3 → dashboard (deprecated env alias, remove next minor)
     rate_limit_reset_credits_refresh_enabled: bool = True
     http_responses_session_bridge_enabled: bool = True
+    # T4 (default ON; see the allow-bounded-inline-images-on-bridge openspec
+    # change): admit inline data-image Responses requests onto the HTTP
+    # responses bridge under two explicit budgets — each image's DECODED
+    # payload at most 5,000,000 bytes (inclusive), and the complete
+    # serialized response.create frame at most 64 MiB, exactly enforced at
+    # the final send. Oversize is the explicit 400 payload_too_large before
+    # any upstream send; historical slimming never runs for image-bearing
+    # requests; unsupported shapes keep the blanket image bypass. Setting
+    # this explicitly to ``false`` is the documented rollback restoring the
+    # pre-contract blanket image bypass for every image request.
+    http_responses_session_bridge_inline_images_enabled: bool = True
+    # T4 kill switch for the gated transcript-core capture writer (the
+    # follow-up to the add-http-bridge-transcript-core schema release). When
+    # enabled, a completed HTTP bridge operation persists its canonical
+    # terminal output items into the transcript-core columns. Opt-in because
+    # transcripts contain sensitive prompt/output content; the default keeps
+    # the schema-only release's request path untouched.
+    http_responses_session_bridge_complete_transcript_capture_enabled: bool = False
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_session_bridge_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor): the same-name
@@ -393,6 +425,10 @@ class Settings(BaseSettings):
     telemetry_enabled: bool | None = None
     telemetry_endpoint: str = "https://telemetry.tokmaxxing.com"
     encryption_key_file: Path = DEFAULT_ENCRYPTION_KEY_FILE
+    # Portable account-bundle uploads and decrypted payloads share this bound.
+    # Eight MiB is ample for many token records while limiting KDF/decode memory
+    # amplification; operators with stricter ingress budgets may lower it.
+    account_bundle_max_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
     # Startup cross-replica encryption-key consistency check against the shared
     # database sentinel: "enforce" refuses startup on mismatch, "warn" logs an
     # ERROR and continues, "off" disables the check.
@@ -432,9 +468,6 @@ class Settings(BaseSettings):
     # a ``model_context_window_overrides`` dashboard row wins for its slug; slugs
     # without a row still read this dict.
     model_context_window_overrides: Annotated[dict[str, int], NoDecode] = Field(default_factory=dict)
-    model_auto_compact_token_limits: dict[str, Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=dict)
-    # Deployment-specific upstream model names; exact substitutions, disabled by default.
-    model_redirects: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict)
     # T1 (topology). Raw socket-peer CIDRs allowed to call the proxy without an
     # API key: a fact of this replica's network namespace (sidecar, pod CIDR),
     # like the trusted-proxy CIDRs below.
@@ -723,20 +756,13 @@ class Settings(BaseSettings):
             return _validate_context_window_entries(value)
         raise TypeError("model_context_window_overrides must be a JSON object string or dict")
 
-    @field_validator("model_redirects", mode="before")
-    @classmethod
-    def _parse_model_redirects(cls, value: ModelRedirectsInput) -> dict[str, str]:
-        if value is None or (isinstance(value, str) and not value.strip()):
-            return {}
-        parsed = json.loads(value) if isinstance(value, str) else value
-        if not isinstance(parsed, dict):
-            raise ValueError("model_redirects must be a JSON object string or dict")
-        for source, target in parsed.items():
-            if not isinstance(source, str) or not source.strip() or not isinstance(target, str) or not target.strip():
-                raise ValueError("model_redirects keys and values must be nonblank strings")
-            if target in parsed:
-                raise ValueError("model_redirects targets must not also be redirect sources")
-        return parsed
+    @model_validator(mode="after")
+    def _bound_inherited_compact_budget(self) -> "Settings":
+        if "compact_request_budget_seconds" not in self.model_fields_set:
+            budget = inherited_compact_budget_seconds(self.proxy_account_lease_ttl_seconds)
+            # A derived default must not become an explicit setting.
+            object.__setattr__(self, "compact_request_budget_seconds", budget)
+        return self
 
     @model_validator(mode="after")
     def _apply_data_dir_defaults(self) -> "Settings":

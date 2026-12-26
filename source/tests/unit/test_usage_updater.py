@@ -18,13 +18,16 @@ from app.core.clients import usage as usage_client_module
 from app.core.crypto import TokenEncryptor
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.core.usage import refresh_scheduler as refresh_scheduler_module
-from app.core.usage.models import UsagePayload
+from app.core.usage.account_limits import AccountUsageLimitState
+from app.core.usage.models import RateLimitPayload, UsagePayload, UsageWindow
 from app.core.usage.refresh_scheduler import _select_long_window_entries
 from app.core.utils.shared_future import _WAITERS_ATTR, wait_on_shared_future
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, UsageHistory
+from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
+from app.modules.usage.mappers import evaluate_account_usage_limit
 from app.modules.usage.repository import UsageWindowWrite
 from app.modules.usage.updater import UsageUpdater
 
@@ -515,7 +518,8 @@ async def test_owned_singleflight_reload_skips_account_that_became_ineligible(
         own_singleflight_sessions=True,
     )
 
-    assert refreshed is False
+    assert refreshed.usage_written is False
+    assert refreshed.fetch_succeeded is False  # ineligible account: no upstream fetch was attempted
     assert refresh_called is False
 
 
@@ -915,6 +919,205 @@ def _make_account(account_id: str, chatgpt_account_id: str, email: str = "a@exam
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage_limit_enabled", [True, False])
+async def test_committed_snapshot_invalidates_selection_cache_only_for_enabled_usage_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    usage_limit_enabled: bool,
+) -> None:
+    account = _make_account("acc_limit_cache_bump", "workspace_limit_cache_bump")
+    account.usage_limit_enabled = usage_limit_enabled
+    account.usage_limit_percent = 50.0
+    repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(repo)
+    invalidations: list[bool] = []
+    monkeypatch.setattr(
+        get_account_selection_cache(),
+        "invalidate",
+        lambda *, propagate=True: invalidations.append(propagate),
+    )
+
+    async def _fetch_usage(**kwargs: object) -> UsagePayload:
+        return UsagePayload(
+            plan_type="plus",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=10.0, reset_at=int(time.time()) + 3600, limit_window_seconds=300
+                )
+            ),
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", _fetch_usage)
+
+    result = await updater._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+
+    assert result.usage_written is True
+    assert invalidations == [usage_limit_enabled]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["recovery_error", "policy_cancel"])
+async def test_committed_limit_snapshot_invalidates_when_post_commit_work_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
+) -> None:
+    account = _make_account("acc_limit_recovery_failure", "workspace_limit_recovery_failure")
+    account.usage_limit_enabled = True
+    account.usage_limit_percent = 50.0
+    repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(repo)
+    invalidations: list[bool] = []
+    monkeypatch.setattr(
+        get_account_selection_cache(),
+        "invalidate",
+        lambda *, propagate=True: invalidations.append(propagate),
+    )
+    if interruption == "recovery_error":
+        monkeypatch.setattr(
+            updater,
+            "_recover_quota_status_from_usage",
+            AsyncMock(side_effect=RuntimeError("status recovery failed")),
+        )
+    else:
+        monkeypatch.setattr(
+            updater,
+            "_usage_limit_enabled_now",
+            AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+
+    async def _fetch_usage(**kwargs: object) -> UsagePayload:
+        del kwargs
+        return UsagePayload(
+            plan_type="plus",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=80.0,
+                    reset_at=int(time.time()) + 3600,
+                    limit_window_seconds=300,
+                )
+            ),
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", _fetch_usage)
+
+    expected_error = RuntimeError if interruption == "recovery_error" else asyncio.CancelledError
+    with pytest.raises(expected_error):
+        await updater._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+
+    assert repo.snapshot_calls
+    assert invalidations == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observation", ["measured", "null", "absent-window"])
+async def test_enable_during_refresh_persists_authoritative_observation_and_reinvalidates_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    observation: str,
+) -> None:
+    refresh_account = _make_account("acc_limit_enable_race", "workspace_limit_enable_race")
+    enabled_account = _make_account("acc_limit_enable_race", "workspace_limit_enable_race")
+    enabled_account.usage_limit_enabled = True
+    enabled_account.usage_limit_percent = 50.0
+    usage_repo = StubUsageRepository(return_rows=True)
+    await usage_repo.add_entry(
+        refresh_account.id,
+        10.0,
+        window="primary",
+        reset_at=int(time.time()) + 3600,
+        window_minutes=300,
+    )
+    accounts_repo = StubAccountsRepository()
+    accounts_repo.accounts_by_id[refresh_account.id] = refresh_account
+    updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
+    fetch_started = asyncio.Event()
+    finish_fetch = asyncio.Event()
+    invalidations: list[str] = []
+    monkeypatch.setattr(
+        get_account_selection_cache(),
+        "invalidate",
+        lambda *args, **kwargs: invalidations.append("invalidated"),
+    )
+
+    async def _fetch_usage(**kwargs: object) -> UsagePayload:
+        del kwargs
+        fetch_started.set()
+        await finish_fetch.wait()
+        if observation == "measured":
+            rate_limit = RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=80.0,
+                    reset_at=int(time.time()) + 3600,
+                    limit_window_seconds=300,
+                )
+            )
+        elif observation == "null":
+            rate_limit = RateLimitPayload(primary_window=UsageWindow(used_percent=None))
+        else:
+            rate_limit = RateLimitPayload()
+        return UsagePayload(plan_type="plus", rate_limit=rate_limit)
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", _fetch_usage)
+
+    refresh = asyncio.create_task(
+        updater._refresh_account(refresh_account, usage_account_id=refresh_account.chatgpt_account_id)
+    )
+    await fetch_started.wait()
+    accounts_repo.accounts_by_id[refresh_account.id] = enabled_account
+    get_account_selection_cache().invalidate()
+    finish_fetch.set()
+    result = await refresh
+
+    assert result.usage_written is True
+    assert invalidations == ["invalidated", "invalidated"]
+    written = usage_repo.snapshot_calls[-1].windows
+    assert len(written) == (3 if observation == "absent-window" else 1)
+    assert written[0].window == "primary"
+    if observation == "measured":
+        assert written[0].used_percent == pytest.approx(80.0)
+        assert written[0].window_minutes == 5
+    else:
+        assert written[0] == UsageWindowWrite(window="primary", used_percent=0.0)
+
+
+@pytest.mark.asyncio
+async def test_present_window_without_used_percent_persists_no_data_placeholder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = _make_account("acc_limit_no_data", "workspace_limit_no_data")
+    account.usage_limit_enabled = True
+    account.usage_limit_percent = 50.0
+    repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(repo)
+
+    async def _fetch_usage(**kwargs: object) -> UsagePayload:
+        del kwargs
+        return UsagePayload(
+            plan_type="plus",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=None,
+                    reset_at=int(time.time()) + 3600,
+                    limit_window_seconds=300,
+                )
+            ),
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", _fetch_usage)
+
+    result = await updater._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+
+    assert result.usage_written is True
+    assert len(repo.snapshot_calls) == 1
+    assert repo.snapshot_calls[0].windows == (
+        UsageWindowWrite(
+            window="primary",
+            used_percent=0.0,
+            reset_at=None,
+            window_minutes=None,
+        ),
+    )
+
+
 def _route() -> ResolvedUpstreamRoute:
     return ResolvedUpstreamRoute(
         mode="account_bound",
@@ -1257,7 +1460,7 @@ async def test_force_refresh_does_not_join_stale_refresh_singleflight(monkeypatc
 
     force_refresh_account.assert_not_awaited()
     release_stale.set()
-    assert await stale_task is False
+    assert (await stale_task).usage_written is False
     refreshed = await force_task
 
     assert refreshed is True
@@ -1310,7 +1513,7 @@ async def test_force_refresh_preserves_cancellation_while_waiting_on_stale_refre
         await force_task
 
     release_stale.set()
-    assert await stale_task is False
+    assert (await stale_task).usage_written is False
     force_refresh_account.assert_not_awaited()
 
 
@@ -1836,7 +2039,10 @@ async def test_usage_refresh_recovers_quota_exceeded_free_weekly_account(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(monkeypatch) -> None:
+@pytest.mark.parametrize("plan_type, minutes", [("free", 43200), ("team", 43800)])
+async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
+    monkeypatch, plan_type, minutes
+) -> None:
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1846,7 +2052,7 @@ async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
                     "primary_window": {
                         "used_percent": 24.0,
                         "reset_at": 1735689600,
-                        "limit_window_seconds": 2592000,
+                        "limit_window_seconds": minutes * 60,
                     },
                     "secondary_window": None,
                 },
@@ -1861,7 +2067,7 @@ async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
     updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
     account = _make_account("acc_free_monthly", "workspace_shared")
     account.status = AccountStatus.QUOTA_EXCEEDED
-    account.plan_type = "free"
+    account.plan_type = plan_type
     accounts_repo.accounts_by_id[account.id] = account
 
     await updater.refresh_accounts([account], latest_usage={})
@@ -1898,7 +2104,7 @@ async def test_usage_refresh_uses_fresh_monthly_row_for_quota_freshness(monkeypa
 
     refreshed = await updater.refresh_accounts([account], latest_usage={})
 
-    assert refreshed is False
+    assert refreshed.usage_written is False
     fetch_usage_mock.assert_not_called()
 
 
@@ -1935,7 +2141,7 @@ async def test_usage_refresh_skips_mismatched_workspace_payload(monkeypatch) -> 
 
     result = await updater.refresh_accounts([account], latest_usage={})
 
-    assert result is False
+    assert result.usage_written is False
     assert usage_repo.entries == []
     assert additional_repo.deleted_account_ids == []
     assert accounts_repo.status_updates == []
@@ -1983,7 +2189,7 @@ async def test_usage_refresh_skips_taken_workspace_slot_payload(monkeypatch) -> 
 
     result = await updater.refresh_accounts([account], latest_usage={})
 
-    assert result is False
+    assert result.usage_written is False
     assert usage_repo.entries == []
     assert additional_repo.entries == []
     assert account.workspace_id is None
@@ -2143,8 +2349,8 @@ async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_usage_refresh_canonicalizes_business_prolite_alias_without_workspace(monkeypatch) -> None:
-    """The upstream Business Premium identifier is the existing Prolite tier."""
+async def test_usage_refresh_recognizes_business_prolite_without_workspace(monkeypatch) -> None:
+    """The Business Pro Lite slug survives a workspace-less paid-plan update."""
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2155,7 +2361,7 @@ async def test_usage_refresh_canonicalizes_business_prolite_alias_without_worksp
                     "primary_window": {
                         "used_percent": 10.0,
                         "reset_at": 1736208000,
-                        "limit_window_seconds": 5 * 60 * 60,
+                        "limit_window_seconds": 7 * 24 * 60 * 60,
                     },
                 },
             }
@@ -2174,8 +2380,8 @@ async def test_usage_refresh_canonicalizes_business_prolite_alias_without_worksp
     await updater.refresh_accounts([account], latest_usage={})
 
     assert usage_repo.entries != []
-    assert account.plan_type == "prolite"
-    assert accounts_repo.metadata_updates[0]["plan_type"] == "prolite"
+    assert account.plan_type == "self_serve_business_prolite"
+    assert accounts_repo.metadata_updates[0]["plan_type"] == "self_serve_business_prolite"
     assert account.workspace_id is None
 
 
@@ -2926,6 +3132,7 @@ class StubAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None = None,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         account = self.accounts_by_id.get(account_id)
         if (
@@ -3047,12 +3254,41 @@ async def test_usage_updater_keeps_account_active_on_bare_402_or_404(
             await updater.refresh_accounts([acc], latest_usage={}),
         ]
 
-    assert refresh_results == [False, False]
+    assert [result.usage_written for result in refresh_results] == [False, False]
     assert fetch_calls == 2
     assert acc.status == AccountStatus.ACTIVE
     assert accounts_repo.status_updates == []
     assert routing_unavailable_calls == []
     assert expected_message in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_usage_updater_deactivated_workspace_excludes_only_its_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return usage_client_module._usage_payload_or_raise(
+            {"error": {"code": "deactivated_workspace", "message": "Workspace has been deactivated"}},
+            402,
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(usage_updater_module, "mark_account_routing_unavailable", routing_unavailable_calls.append)
+    unavailable = _make_account("workspace_a", "workspace_a", email="shared@example.test")
+    healthy = _make_account("workspace_b", "workspace_b", email="shared@example.test")
+    unavailable.chatgpt_user_id = healthy.chatgpt_user_id = "shared_user"
+    accounts_repo = StubAccountsRepository()
+    accounts_repo.accounts_by_id.update({unavailable.id: unavailable, healthy.id: healthy})
+    updater = UsageUpdater(StubUsageRepository(), accounts_repo=accounts_repo)
+
+    result = await updater.refresh_accounts([unavailable], latest_usage={})
+    assert result.usage_written is False
+    assert result.fetch_succeeded is False
+    assert unavailable.status == AccountStatus.DEACTIVATED
+    assert unavailable.deactivation_reason == "Usage API error: HTTP 402 - Workspace has been deactivated"
+    assert healthy.status == AccountStatus.ACTIVE
+    assert healthy.deactivation_reason is None
+    assert routing_unavailable_calls == [unavailable.id]
+    assert [update["account_id"] for update in accounts_repo.status_updates] == [unavailable.id]
 
 
 @pytest.mark.asyncio
@@ -3263,13 +3499,52 @@ async def test_usage_updater_retry_keeps_account_active_on_bare_404(
     with caplog.at_level(logging.WARNING, logger="app.core.clients.usage"):
         refreshed = await updater.refresh_accounts([acc], latest_usage={})
 
-    assert refreshed is False
+    assert refreshed.usage_written is False
     assert fetch_calls == 2
     ensure_fresh.assert_awaited_once_with(acc, force=True)
     assert acc.status == AccountStatus.ACTIVE
     assert accounts_repo.status_updates == []
     assert routing_unavailable_calls == []
     assert "Usage fetch failed (404)" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_retries", [False, True])
+async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch, http_retries) -> None:
+    from app.core.clients.usage import UsageFetchError
+
+    initial_start = datetime(2026, 11, 30, 12)
+    retry_start = initial_start + timedelta(seconds=2)
+    request_started_at = retry_start + timedelta(seconds=1) if http_retries else None
+    now = initial_start
+    account = _make_account("acc_retry_timestamp", "workspace_retry_timestamp")
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=StubAccountsRepository())
+    assert updater._auth_manager is not None
+    first = True
+
+    async def fetch(**_kwargs):
+        nonlocal first
+        if first:
+            first = False
+            raise UsageFetchError(401, "Unauthorized")
+        return usage_client_module._usage_payload_or_raise(
+            {"rate_limit": {"primary_window": {"used_percent": 1}}}, 200, request_started_at=request_started_at
+        )
+
+    async def refresh_token(*_args, **_kwargs):
+        nonlocal now
+        now = retry_start
+        return account
+
+    persist = AsyncMock(wraps=usage_repo.add_account_snapshot)
+    monkeypatch.setattr(usage_repo, "add_account_snapshot", persist)
+    monkeypatch.setattr(updater._auth_manager, "ensure_fresh", refresh_token)
+    monkeypatch.setattr(usage_updater_module, "utcnow", lambda: now)
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch)
+    assert await updater.force_refresh(account)
+    assert persist.await_args is not None
+    assert persist.await_args.kwargs["recorded_at"] == (request_started_at or retry_start)
 
 
 @pytest.mark.asyncio
@@ -3479,7 +3754,7 @@ async def test_usage_updater_refresh_accounts_returns_false_when_rate_limit_miss
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate({})
 
-    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", stub_fetch_usage)
 
     usage_repo = StubUsageRepository(return_rows=True)
     updater = UsageUpdater(usage_repo, accounts_repo=None)
@@ -3487,8 +3762,39 @@ async def test_usage_updater_refresh_accounts_returns_false_when_rate_limit_miss
 
     refreshed = await updater.refresh_accounts([acc], latest_usage={})
 
-    assert refreshed is False
+    assert refreshed.usage_written is False
     assert len(usage_repo.entries) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan_type", ["plus", "free"])
+async def test_usage_updater_persists_unavailable_placeholder_when_rate_limit_missing(monkeypatch, plan_type) -> None:
+
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return UsagePayload.model_validate({})
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=None)
+    acc = _make_account("acc_no_rate", "workspace_no_rate", email="no-rate@example.com")
+
+    acc.plan_type = plan_type
+    acc.usage_limit_enabled = True
+    acc.usage_limit_weekly_percent = 90
+    for window, minutes in [("primary", 10080 if plan_type == "free" else 300), ("secondary", 10080)]:
+        await usage_repo.add_entry(acc.id, 5, window=window, window_minutes=minutes, reset_at=int(time.time()) + 3600)
+    refreshed = await updater._refresh_account(acc, usage_account_id=acc.chatgpt_account_id)
+
+    assert refreshed.usage_written is True
+    state = evaluate_account_usage_limit(
+        acc,
+        primary=await usage_repo.latest_entry_for_account(acc.id, window="primary"),
+        secondary=await usage_repo.latest_entry_for_account(acc.id, window="secondary"),
+        monthly=await usage_repo.latest_entry_for_account(acc.id, window="monthly"),
+        refresh_interval_seconds=60,
+    )
+    assert state is AccountUsageLimitState.DATA_UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -3514,7 +3820,7 @@ async def test_usage_updater_refresh_accounts_returns_false_on_401_retry_failure
     accounts_repo.accounts_by_id[acc.id] = acc
     refreshed = await updater.refresh_accounts([acc], latest_usage={})
 
-    assert refreshed is False
+    assert refreshed.usage_written is False
     assert len(usage_repo.entries) == 0
 
 
@@ -3558,7 +3864,7 @@ async def test_usage_updater_refresh_accounts_returns_true_when_any_window_writt
 
     refreshed = await updater.refresh_accounts([acc], latest_usage={})
 
-    assert refreshed is True
+    assert refreshed.usage_written is True
     assert len(usage_repo.entries) == 1
 
 
@@ -3589,7 +3895,7 @@ async def test_usage_updater_refresh_accounts_returns_true_when_partial_write(mo
 
     refreshed = await updater.refresh_accounts([acc_skip, acc_write], latest_usage={})
 
-    assert refreshed is True
+    assert refreshed.usage_written is True
     assert len(usage_repo.entries) == 1
 
 
@@ -3637,8 +3943,8 @@ async def test_usage_updater_singleflights_concurrent_refreshes(monkeypatch) -> 
     first_refreshed, second_refreshed = await asyncio.gather(first, second)
 
     assert fetch_calls == 1
-    assert first_refreshed is True
-    assert second_refreshed is True
+    assert first_refreshed.usage_written is True
+    assert second_refreshed.usage_written is True
     assert len(usage_repo.entries) == 1
 
 
@@ -3925,7 +4231,7 @@ async def test_additional_rate_limits_sync_even_when_main_rate_limit_missing(mon
 
     # Additional-only accounts write additional data and mark themselves as fresh
     # to prevent tight re-polling (R6-F1).
-    assert refreshed is True
+    assert refreshed.usage_written is True
     assert usage_repo.entries == []
     assert len(additional_repo.entries) == 1
     assert additional_repo.entries[0].limit_name == "o-pro"
@@ -5415,3 +5721,151 @@ async def test_requested_refresh_registers_owned_lane_before_first_suspension(
     await requested
     assert lookups == [stored_account.id]
     assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}
+
+
+@pytest.mark.parametrize("with_reset_credit", [True, False])
+@pytest.mark.asyncio
+async def test_expired_cooldown_reset_poll_retains_snapshot_fence(
+    monkeypatch: pytest.MonkeyPatch,
+    with_reset_credit: bool,
+) -> None:
+    from app.core.usage.models import RateLimitPayload, UsageWindow
+    from app.modules.usage.updater import ResetCreditRedemption
+
+    now = int(time.time())
+    old_deadline = now - 60
+    acc = _make_account("acc_expired_fence", "workspace_expired_fence")
+    acc.plan_type = "pro"
+    acc.status = AccountStatus.RATE_LIMITED
+    acc.reset_at = old_deadline
+    acc.blocked_at = now - 3600
+
+    recorded_snapshots: list[tuple[datetime, tuple[int, ...]] | None] = []
+
+    class RecordingAccountsRepository(StubAccountsRepository):
+        async def update_status_if_current(
+            self,
+            account_id: str,
+            status: AccountStatus,
+            deactivation_reason: str | None = None,
+            reset_at: int | None = None,
+            blocked_at: int | None = None,
+            *,
+            expected_status: AccountStatus,
+            expected_deactivation_reason: str | None = None,
+            expected_reset_at: int | None = None,
+            expected_blocked_at: int | None = None,
+            expected_refresh_token_encrypted: bytes | None = None,
+            expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
+        ) -> bool:
+            recorded_snapshots.append(expected_usage_snapshot)
+            return await super().update_status_if_current(
+                account_id,
+                status,
+                deactivation_reason,
+                reset_at,
+                blocked_at,
+                expected_status=expected_status,
+                expected_deactivation_reason=expected_deactivation_reason,
+                expected_reset_at=expected_reset_at,
+                expected_blocked_at=expected_blocked_at,
+                expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+                expected_usage_snapshot=expected_usage_snapshot,
+            )
+
+    accounts_repo = RecordingAccountsRepository()
+    accounts_repo.accounts_by_id[acc.id] = acc
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
+
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=0.0,
+                    reset_at=now + 7 * 24 * 3600,
+                    limit_window_seconds=604_800,
+                )
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+
+    redemption = (
+        ResetCreditRedemption(
+            started_at=float(now - 5),
+            baseline_reset_at=(
+                UsageHistory(
+                    account_id=acc.id,
+                    window="primary",
+                    used_percent=100.0,
+                    reset_at=old_deadline,
+                    reset_at_is_absolute=True,
+                    window_minutes=10_080,
+                ),
+            ),
+        )
+        if with_reset_credit
+        else None
+    )
+
+    refreshed = await updater.force_refresh(acc, reset_credit_redemption=redemption)
+
+    assert refreshed is True
+    assert acc.status == AccountStatus.ACTIVE
+    assert len(recorded_snapshots) == 1
+    if with_reset_credit:
+        assert recorded_snapshots[0] is not None
+    else:
+        assert recorded_snapshots[0] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_credits", "unlimited", "balance_str", "expected_balance"),
+    [
+        (False, False, "0", 0.0),
+        (True, False, "15.5", 15.5),
+    ],
+)
+async def test_secondary_only_poller_snapshot_persists_credit_status(
+    monkeypatch,
+    has_credits: bool,
+    unlimited: bool,
+    balance_str: str,
+    expected_balance: float,
+) -> None:
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": None,
+                    "secondary_window": {
+                        "used_percent": 100.0,
+                        "reset_at": 1735693200,
+                        "limit_window_seconds": 604800,
+                    },
+                },
+                "credits": {
+                    "has_credits": has_credits,
+                    "unlimited": unlimited,
+                    "balance": balance_str,
+                },
+            }
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+
+    usage_repo = StubUsageRepository()
+    updater = UsageUpdater(usage_repo, accounts_repo=None)
+    acc = _make_account("acc_sec_credits", "workspace_sec_credits", email="sec@example.com")
+
+    await updater.refresh_accounts([acc], latest_usage={})
+
+    assert len(usage_repo.entries) == 1
+    secondary = usage_repo.entries[0]
+    assert secondary.window == "secondary"
+    assert secondary.credits_has is has_credits
+    assert secondary.credits_unlimited is unlimited
+    assert secondary.credits_balance == expected_balance

@@ -53,6 +53,7 @@ def _to_response(row: ApiKeyData) -> ApiKeyResponse:
         key_prefix=row.key_prefix,
         allowed_models=row.allowed_models,
         apply_to_codex_model=row.apply_to_codex_model,
+        auto_enable_astra_notes=row.auto_enable_astra_notes,
         enforced_model=row.enforced_model,
         enforced_reasoning_effort=row.enforced_reasoning_effort,
         allowed_reasoning_efforts=row.allowed_reasoning_efforts,
@@ -72,6 +73,7 @@ def _to_response(row: ApiKeyData) -> ApiKeyResponse:
         limits=[
             LimitRuleResponse(
                 id=li.id,
+                pool_share=li.pool_share,
                 limit_type=li.limit_type,
                 limit_window=li.limit_window,
                 max_value=li.max_value,
@@ -107,6 +109,8 @@ def _build_limit_inputs(payload: ApiKeyCreateRequest | ApiKeyUpdateRequest) -> l
             limit_inputs.append(
                 LimitRuleInput(
                     limit_type=lr.limit_type,
+                    pool_share=lr.pool_share,
+                    pool_share_set="pool_share" in lr.model_fields_set,
                     limit_window=lr.limit_window,
                     max_value=lr.max_value,
                     model_filter=lr.model_filter,
@@ -146,6 +150,7 @@ async def create_api_key(
                 name=payload.name,
                 allowed_models=payload.allowed_models,
                 apply_to_codex_model=payload.apply_to_codex_model,
+                auto_enable_astra_notes=payload.auto_enable_astra_notes,
                 enforced_model=payload.enforced_model,
                 enforced_reasoning_effort=payload.enforced_reasoning_effort,
                 allowed_reasoning_efforts=payload.allowed_reasoning_efforts,
@@ -212,6 +217,8 @@ async def update_api_key(
         allowed_models_set="allowed_models" in fields,
         apply_to_codex_model=payload.apply_to_codex_model,
         apply_to_codex_model_set="apply_to_codex_model" in fields,
+        auto_enable_astra_notes=payload.auto_enable_astra_notes,
+        auto_enable_astra_notes_set="auto_enable_astra_notes" in fields,
         enforced_model=payload.enforced_model,
         enforced_model_set="enforced_model" in fields,
         enforced_reasoning_effort=payload.enforced_reasoning_effort,

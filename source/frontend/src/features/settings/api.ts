@@ -5,6 +5,12 @@ import {
   DashboardSettingsSchema,
   ModelContextWindowOverrideUpsertRequestSchema,
   ModelContextWindowOverridesSchema,
+  NordVpnCatalogSchema,
+  NordVpnDetectionSchema,
+  NordVpnImportRequestSchema,
+  NordVpnImportResponseSchema,
+  NordVpnTestRequestSchema,
+  NordVpnTestResponseSchema,
   SettingsUpdateRequestSchema,
   TelemetryConsentSchema,
   TelemetryConsentUpdateRequestSchema,
@@ -45,6 +51,12 @@ export function updateTelemetryConsent(payload: unknown) {
   });
 }
 
+export function acknowledgeTelemetryNotice(noticeVersion: number) {
+  return post(`${TELEMETRY_PATH}/notice-ack`, TelemetryConsentSchema, {
+    body: { notice_version: noticeVersion },
+  });
+}
+
 export function getUpstreamProxyAdmin() {
   return get(UPSTREAM_PROXY_PATH, UpstreamProxyAdminSchema);
 }
@@ -61,6 +73,28 @@ export function testUpstreamProxyEndpoint(endpointId: string) {
     `${UPSTREAM_PROXY_PATH}/endpoints/${encodeURIComponent(endpointId)}/test`,
     UpstreamProxyEndpointTestResponseSchema,
   );
+}
+
+export function getNordVpnDetection() {
+  return get(`${UPSTREAM_PROXY_PATH}/nordvpn/detection`, NordVpnDetectionSchema);
+}
+
+export function getNordVpnCatalog() {
+  return get(`${UPSTREAM_PROXY_PATH}/nordvpn/catalog`, NordVpnCatalogSchema);
+}
+
+export function testNordVpnProxy(payload: unknown) {
+  const validated = NordVpnTestRequestSchema.parse(payload);
+  return post(`${UPSTREAM_PROXY_PATH}/nordvpn/test`, NordVpnTestResponseSchema, {
+    body: validated,
+  });
+}
+
+export function importNordVpn(payload: unknown) {
+  const validated = NordVpnImportRequestSchema.parse(payload);
+  return post(`${UPSTREAM_PROXY_PATH}/nordvpn/import`, NordVpnImportResponseSchema, {
+    body: validated,
+  });
 }
 
 export function createUpstreamProxyPool(payload: unknown) {

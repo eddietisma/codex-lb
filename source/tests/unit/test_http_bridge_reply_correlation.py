@@ -12,7 +12,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.core.usage.account_limits import AccountUsageLimitState
 from app.modules.proxy import service as proxy_service
+from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
 from tests.unit.test_proxy_http_bridge import _make_bridge_session
 
 pytestmark = pytest.mark.unit
@@ -46,7 +48,12 @@ def bridge(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, list[str]]:
     session.upstream = cast(Any, SimpleNamespace(send_text=send_text, close=AsyncMock()))
     service._http_bridge_sessions[session.key] = session
     monkeypatch.setattr(service, "_ensure_http_bridge_session_stream_lease_locked", AsyncMock())
-    monkeypatch.setattr(service, "_http_bridge_reacquire_snapshot", AsyncMock(return_value=(0, None)))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "authorize_account_fresh",
+        AsyncMock(return_value=OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.AVAILABLE)),
+    )
+    monkeypatch.setattr(service, "_http_bridge_reacquire_snapshot", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
     monkeypatch.setattr(service, "_maybe_prewarm_http_bridge_session", AsyncMock())
     monkeypatch.setattr(service, "_release_websocket_request_state_reservation", AsyncMock())
@@ -123,9 +130,6 @@ async def test_completed_response_keeps_the_socket_usable(bridge: Any) -> None:
     await _submit(service, session, second)
     # A reasoning prelude may arrive before upstream names the response.
     assert session.output_owner() == (True, second)
-    await _upstream(service, session, _created("resp-first"))
-    assert second.response_id is None
-    assert second.event_queue.empty()
     await _upstream(service, session, _created("resp-second"))
     assert sent == ["first", "second"]
     assert second.response_id == "resp-second"

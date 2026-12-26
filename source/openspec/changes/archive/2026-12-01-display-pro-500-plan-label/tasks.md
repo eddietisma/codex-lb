@@ -1,2 +1,0 @@
-- [x] Update the shared plan formatter and its display requirements.
-- [x] Verify the account list and throughput legend show `Pro 500`.

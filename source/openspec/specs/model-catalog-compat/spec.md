@@ -2,9 +2,7 @@
 
 ## Purpose
 Governs the model catalogs codex-lb serves to Codex-native and OpenAI-compatible clients, and how those catalogs feed routing. Fresh instances need a usable bootstrap catalog before the first upstream refresh, refreshed upstream data must then stay authoritative and replica-coherent, and catalog metadata (context windows, speed tiers, reasoning efforts, model-source identity) must be preserved exactly so clients can parse it. It also fixes how per-account catalog knowledge constrains or degrades pooled routing without falsely excluding accounts.
-
 ## Requirements
-
 ### Requirement: Bootstrap model catalog is available before refresh
 
 Before the first successful upstream model-registry refresh, the system MUST
@@ -300,17 +298,24 @@ The configured fallback Codex client version (used when the live Codex release l
 
 ### Requirement: Dashboard model metadata exposes supported reasoning efforts
 
-When serving `GET /api/models`, the system MUST expose the supported reasoning
-efforts advertised by each public model catalog entry. The response MUST include
-new upstream-supported efforts such as `max` and `ultra` instead of filtering
-them out.
+When serving `GET /api/models` and `GET /backend-api/codex/models`, the system
+MUST expose supported reasoning efforts advertised by each public model catalog
+entry, including extended efforts such as `max`, `ultra`, and `persistent`,
+instead of filtering them out.
 
 #### Scenario: Dashboard model list exposes GPT-5.6 reasoning efforts
 
-- **WHEN** the model catalog contains `gpt-5.6-sol` with supported efforts `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`
+- **WHEN** the model catalog contains `gpt-5.6-sol` with supported efforts `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`
 - **WHEN** a client calls `GET /api/models`
-- **THEN** the `gpt-5.6-sol` entry's `supportedReasoningEfforts` includes `max` and `ultra`
+- **THEN** the `gpt-5.6-sol` entry's `supportedReasoningEfforts` includes `max`, `ultra`, and `persistent`
 - **AND** `defaultReasoningEffort` reflects the catalog default
+
+#### Scenario: Codex model catalog preserves persistent reasoning effort
+
+- **WHEN** a model entry advertises `persistent` in `supported_reasoning_levels` and `default_reasoning_level`
+- **AND** a client calls `GET /backend-api/codex/models`
+- **THEN** the entry preserves `persistent` in `supported_reasoning_levels` and `default_reasoning_level`
+- **AND** unknown efforts outside the wire allowlist remain filtered out
 
 ### Requirement: Source-model Codex catalog entries are Codex-parseable
 
@@ -1403,76 +1408,53 @@ The per-model reported context window override (`model_context_window_overrides`
 - **THEN** the merged overrides are resolved once before the per-model loop from the cached row snapshot and the process settings
 - **AND** no database read happens per model entry
 
-### Requirement: Local GPT-6.1 Sol catalog enables Lite
+### Requirement: Published Codex providers enable authenticated model discovery
 
-This local deployment MUST report `use_responses_lite: true` for the
-`gpt-6.1-sol` entry in Codex-native model catalogs, regardless of the upstream
-flag. It MUST preserve other model metadata, other model entries, and the
-upstream registry's Lite value. Existing request serialization MUST remain
-unchanged.
+The published machine-local Codex configuration example MUST enable
+`features.api_key_model_discovery` and MUST provide an explicit
+`model_catalog_url` for each documented codex-lb provider. Each catalog URL
+MUST use the same origin as that provider's `base_url` and target
+`/backend-api/codex/models`.
 
-#### Scenario: GPT-6.1 Sol has upstream capability metadata
+The inline client setup examples MUST supply the same discovery settings.
+Adding discovery settings MUST preserve provider selection, existing
+authentication settings, and the separation between ordinary traffic and
+opt-in capability routing.
 
-- **GIVEN** upstream reports `gpt-6.1-sol` with either value of `use_responses_lite`
-- **WHEN** a client requests a Codex-native model catalog
-- **THEN** the entry reports `use_responses_lite: true`
-- **AND** upstream registry metadata remains unchanged
+#### Scenario: API-key provider has an explicit discovery path
+- **WHEN** a user configures the published codex-lb provider with an API key in a Codex client supporting API-key model discovery
+- **THEN** the example enables API-key discovery and supplies the native catalog URL
+- **AND** the documented discovery configuration does not depend on a previously cached model list
 
-#### Scenario: Other models retain their advertised capabilities
+#### Scenario: Opt-in provider retains isolated capability routing
+- **WHEN** a user selects the documented opt-in capability provider
+- **THEN** that provider also supplies an explicit native catalog URL
+- **AND** its capability header remains absent from the ordinary provider
 
-- **GIVEN** upstream reports another model with either value of `use_responses_lite`
-- **WHEN** a client requests a Codex-native model catalog
-- **THEN** that model retains its upstream `use_responses_lite` value
+### Requirement: Source-model base instructions are preserved in Codex catalogs
 
-### Requirement: Local standard GPT-6.1 Sol requests omit historical Lite bundles
+For enabled OpenAI-compatible source models eligible for Codex catalogs,
+`GET /backend-api/codex/models` and `GET /v1/models` with `client_version` MUST emit a string-valued
+`raw_metadata_json.base_instructions` unchanged in the catalog's
+`base_instructions` field. Missing or non-string values MUST emit the existing
+empty-string default. This projection MUST preserve the existing passthrough
+of client capability metadata and MUST NOT imply support for additional tools.
 
-When a `gpt-6.1-sol` request explicitly supplies top-level `tools`, the local
-proxy MUST omit `additional_tools` input items from its upstream serialization.
-It MUST preserve current tool declarations and other history items without
-mutating the original request. Historical bundles alone MUST NOT enable Lite for
-these standard requests. Requests without explicit top-level tools and other
-models MUST retain their existing behavior.
+#### Scenario: Source instructions reach both Codex catalog routes
 
-#### Scenario: Existing thread switches from Lite to standard tools
+- **GIVEN** an enabled Responses-capable source model declares string base instructions
+- **WHEN** a client requests either Codex catalog route
+- **THEN** the entry contains the exact instructions, including whitespace and Unicode
+- **AND** existing `tool_mode` and `multi_agent_version` metadata remain unchanged
 
-- **GIVEN** a GPT-6.1 Sol request contains historical `additional_tools` and explicit top-level tools
-- **WHEN** the proxy serializes the upstream request
-- **THEN** it omits the historical tool bundle and retains current tools
-- **AND** it does not synthesize a Lite marker from the omitted bundle
+#### Scenario: Missing or malformed instructions retain the empty default
 
-#### Scenario: An existing Lite client omits standard tools
+- **GIVEN** an eligible source model omits base instructions or supplies a non-string value
+- **WHEN** a client requests its Codex catalog entry
+- **THEN** the entry contains `base_instructions` with the empty string
 
-- **GIVEN** a GPT-6.1 Sol request includes `additional_tools` and omits top-level tools
-- **WHEN** the proxy serializes the upstream request
-- **THEN** the Lite bundle remains unchanged
+#### Scenario: An explicitly empty instruction string stays empty
 
-### Requirement: Bootstrap discovery recognizes GPT-6.1 Sol
-
-The bootstrap catalog MUST include `gpt-6.1-sol` with a 500,000-token default
-context window, an 872,000-token maximum context window, minimum client version
-`0.153.0`, and Code Mode metadata. The local Codex-native catalog MUST report
-`use_responses_lite: true` for this entry. Refreshed model catalogs, API-key
-restrictions, and authoritative model suppression MUST retain precedence.
-
-#### Scenario: Client discovers models before the first refresh
-
-- **GIVEN** the live registry has no snapshot
-- **WHEN** a client requests a Codex-native model catalog
-- **THEN** GPT-6.1 Sol is present with its default and maximum context windows
-- **AND** the entry reports `use_responses_lite: true` and `tool_mode: code_mode_only`
-
-#### Scenario: Upstream metadata supersedes bootstrap values
-
-- **GIVEN** a successful refresh supplies GPT-6.1 Sol metadata
-- **WHEN** a client discovers models
-- **THEN** refreshed metadata supersedes the bootstrap entry except for the local Lite opt-in
-
-### Requirement: Operators can lower native Codex automatic compaction thresholds
-
-The native Codex catalog MUST apply a configured per-model automatic compaction threshold. The threshold MUST fit the advertised context window and MUST NOT increase a positive upstream threshold. The setting MUST leave context-window metadata and request byte limits intact.
-
-#### Scenario: An image-heavy model has a lower compaction threshold
-- **GIVEN** a model advertises an 872000-token context window with no automatic compaction threshold
-- **WHEN** an operator sets its automatic compaction threshold to 350000
-- **THEN** the native catalog advertises the 350000-token threshold and the 872000-token context window
-- **AND** the OpenAI-compatible catalog retains its existing metadata
+- **GIVEN** an eligible source model declares an empty instruction string
+- **WHEN** a client requests its Codex catalog entry
+- **THEN** the entry contains the empty string without substituting bundled instructions

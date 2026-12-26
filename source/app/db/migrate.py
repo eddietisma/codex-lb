@@ -5,25 +5,28 @@ import logging
 import re
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
+from logging.config import dictConfig
 from pathlib import Path
-from typing import Any, Iterator, cast
+from typing import Any, cast
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from alembic.script.revision import RevisionError
+from alembic.script.revision import RevisionError, _relative_destination
 from alembic.util.exc import CommandError
 from anyio import to_thread
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import bindparam, create_engine, inspect, text
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection
 
 from app.core.config.settings import get_settings
+from app.core.runtime_logging import build_log_config
 from app.db.alembic.revision_ids import LEGACY_MIGRATION_TO_NEW_REVISION, OLD_TO_NEW_REVISION_MAP, REVISION_ID_PATTERN
 from app.db.migration_lock import migration_lock
 from app.db.migration_url import to_sync_database_url
@@ -62,16 +65,30 @@ LEGACY_TO_REVISION: dict[str, str] = {
     migration_name: LEGACY_MIGRATION_TO_NEW_REVISION[migration_name] for migration_name in LEGACY_MIGRATION_ORDER
 }
 
-_BRANCHED_ENFORCEMENT_LEGACY_REVISION = "013_add_api_key_enforcement_fields"
-_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR = OLD_TO_NEW_REVISION_MAP[_BRANCHED_ENFORCEMENT_LEGACY_REVISION]
-_BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS = frozenset(
-    {
-        "20260225_000000_add_dashboard_settings_routing_strategy",
-        "20260228_020000_align_api_key_limit_enum_types",
-        "20260228_030000_add_api_firewall_allowlist",
-        "20260307_000000_add_api_key_enforcement_fields",
-    }
-)
+
+def _resolve_remapped_revisions(
+    script_directory: ScriptDirectory,
+    current_revisions: Sequence[str],
+) -> tuple[str, ...]:
+    remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
+    if len(remapped_set) <= 1:
+        return tuple(sorted(remapped_set))
+
+    if not any(revision in OLD_TO_NEW_REVISION_MAP for revision in current_revisions):
+        return tuple(sorted(remapped_set))
+
+    # A legacy branch stamp that remaps to an ancestor of another active stamp
+    # overlaps in Alembic's upgrade planner unless collapsed to the surviving
+    # descendant.
+    strict_ancestors: set[str] = set()
+    for revision in remapped_set:
+        for ancestor in script_directory.iterate_revisions(revision, "base"):
+            if ancestor.revision and ancestor.revision != revision:
+                strict_ancestors.add(ancestor.revision)
+
+    return tuple(sorted(revision for revision in remapped_set if revision not in strict_ancestors))
+
+
 _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
     "usage_history": frozenset(
         {
@@ -90,8 +107,8 @@ _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
             "idx_logs_model_effort_time",
             "idx_logs_status_error_time",
             "idx_logs_source_requested_at",
+            "idx_logs_model_source_deleted",
             "idx_logs_dash_usage_covering",
-            "idx_logs_throughput_covering",
             "idx_logs_missing_cost",
             "idx_logs_live_api_key",
             "idx_logs_live_model_effort",
@@ -131,6 +148,74 @@ _LEGACY_EXTRA_COLUMNS = frozenset(
         ("request_logs", "prewarm_canary_bucket"),
         ("request_logs", "prewarm_eligible_reason"),
     }
+)
+
+
+_USAGE_LIMIT_SCALAR_REVISION = "20260728_010000_add_account_usage_limits"
+_USAGE_LIMIT_OVERRIDE_REVISION = "20260910_010000_add_usage_limit_overrides"
+_USAGE_LIMIT_UPSTREAM_REVISION = "20260918_000000_merge_scim_and_overflow_heads"
+_USAGE_LIMIT_REVIEW_REVISION = "20261002_010000_merge_usage_limit_review_heads"
+_USAGE_LIMIT_STAMPS = frozenset(
+    {
+        _USAGE_LIMIT_SCALAR_REVISION,
+        _USAGE_LIMIT_OVERRIDE_REVISION,
+        "20261002_000000_merge_usage_limits_and_main_heads",
+        _USAGE_LIMIT_REVIEW_REVISION,
+    }
+)
+_USAGE_LIMIT_REPAIR_SENTINEL = "usage_limit_upstream_repair"
+_USAGE_LIMIT_REPAIR_REQUEST_SENTINEL = "usage_limit_upstream_repair_request"
+_USAGE_LIMIT_REPAIR_TARGET_SENTINEL = "usage_limit_upstream_repair_target"
+# Distinctive markers for the observed historical parents, in upstream order.
+# Dots identify columns and @ indexes; bare names identify whole tables. This
+# recognizes those snapshots, not arbitrary drift in unrelated schema objects.
+_USAGE_LIMIT_SCHEMA_CHECKPOINTS: tuple[tuple[str, str, str], ...] = (
+    ("20260816_000000_add_model_source_embeddings", "", ""),
+    (
+        "20260830_000000_add_quota_warmup_claim_expiry",
+        "http_bridge_retry_circuits.admission_generation http_bridge_operations.spool_format "
+        "http_bridge_operation_event_chunks quota_planner_decisions.lease_expires_at "
+        "accounts@idx_accounts_chatgpt_account_id",
+        "",
+    ),
+    (
+        "20260909_130000_add_request_logs_live_facet_indexes",
+        "model_source_pins dashboard_settings.subscription_overflow_source_id "
+        "dashboard_settings.subscription_overflow_drain_until "
+        "dashboard_settings.conversation_archive_enabled model_context_window_overrides "
+        "request_report_hourly_rollups automation_runs.claim_budget_seconds "
+        "request_logs@idx_logs_live_api_key request_logs@idx_logs_live_model_effort "
+        "request_logs@idx_logs_live_status_error",
+        "",
+    ),
+    (
+        "20260910_000000_request_logs_missing_cost_index",
+        "request_logs@idx_logs_missing_cost",
+        "",
+    ),
+    (
+        "20260912_000000_merge_thread_cache_and_bridge_retirement_heads",
+        "dashboard_roles dashboard_users dashboard_identities dashboard_user_invites "
+        "dashboard_auth_providers dashboard_role_mappings api_keys.owner_user_id "
+        "dashboard_settings.local_login_policy dashboard_settings.thread_cache_identity_mode "
+        "dashboard_settings.http_responses_session_bridge_operation_spool_retention_seconds "
+        "http_bridge_operations.terminal_append_phase http_bridge_sessions.continuity_abandoned_at "
+        "model_source_pins@ix_model_source_pins_kind_expires_at request_logs.sticky_kind",
+        "",
+    ),
+    (
+        "20260912_010000_drop_legacy_dashboard_credentials",
+        "legacy_credentials_retired",
+        "dashboard_settings.password_hash dashboard_settings.totp_secret_encrypted "
+        "dashboard_settings.totp_last_verified_step",
+    ),
+    (
+        _USAGE_LIMIT_UPSTREAM_REVISION,
+        "dashboard_oidc_login_flows dashboard_scim_tokens dashboard_identities.user_name "
+        "dashboard_auth_providers.test_login_verified_at",
+        "model_source_pins model_source_pins@ix_model_source_pins_kind_expires_at "
+        "dashboard_settings.subscription_overflow_source_id dashboard_settings.subscription_overflow_drain_until",
+    ),
 )
 
 
@@ -192,7 +277,7 @@ def _required_sqlalchemy_url(config: Config) -> str:
 
 
 @contextmanager
-def _sync_connection(sync_database_url: str) -> Iterator[Connection]:
+def _sync_connection(sync_database_url: str) -> Generator[Connection]:
     engine = create_engine(sync_database_url, future=True)
     try:
         with engine.connect() as connection:
@@ -202,7 +287,7 @@ def _sync_connection(sync_database_url: str) -> Iterator[Connection]:
 
 
 @contextmanager
-def _sync_transaction(sync_database_url: str) -> Iterator[Connection]:
+def _sync_transaction(sync_database_url: str) -> Generator[Connection]:
     engine = create_engine(sync_database_url, future=True)
     try:
         with engine.begin() as connection:
@@ -483,16 +568,8 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
                 f"unsupported={','.join(unsupported)}"
             )
 
-        remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
-
-        if (
-            _BRANCHED_ENFORCEMENT_LEGACY_REVISION in current_revisions
-            and _BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR in remapped_set
-            and remapped_set & _BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS
-        ):
-            remapped_set.discard(_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR)
-
-        remapped = tuple(sorted(remapped_set))
+        script_directory = ScriptDirectory.from_config(config)
+        remapped = _resolve_remapped_revisions(script_directory, current_revisions)
         if remapped == current_revisions:
             return ()
 
@@ -629,18 +706,19 @@ def _is_ignored_schema_drift(connection: Connection, diff: object) -> bool:
     return False
 
 
-_OBJECT_ADDRESS_RE = re.compile(r" object at 0x[0-9a-fA-F]+>")
+_OBJECT_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+>")
 
 
 def _stable_diff_repr(diff: object) -> str:
     """Render an autogenerate diff without CPython object addresses.
 
-    SQLAlchemy renders constraint members as ``<... object at 0x7f...>``, so the
-    repr of an otherwise identical foreign-key diff differs between two calls in
-    the same process. Drift output is compared and shown to operators, so it has
-    to be stable.
+    SQLAlchemy renders constraint members as ``<... object at 0x7f...>`` and
+    callable column defaults as ``<function ... at 0x7f...>`` (SQLAlchemy 2.1.8+
+    wraps the callable afresh on every column copy), so the repr of an otherwise
+    identical diff differs between two calls in the same process. Drift output
+    is compared and shown to operators, so it has to be stable.
     """
-    return _OBJECT_ADDRESS_RE.sub(" object>", repr(diff))
+    return _OBJECT_ADDRESS_RE.sub(">", repr(diff))
 
 
 def check_schema_drift(database_url: str) -> tuple[str, ...]:
@@ -716,11 +794,15 @@ _CREDENTIAL_DROP_DRAIN_WARNING = (
 #: Frozen as a literal on both sides for the same reason the revision freezes
 #: its identifiers: neither may import the other.
 LEGACY_CREDENTIALS_RETIRED_SENTINEL = "dashboard_legacy_credentials_retired"
+# Only this merge writes the marker, and its downgrade removes it. Context
+# tables alone are deliberately insufficient evidence to adopt an unknown schema.
+CONTEXT_OIDC_MERGE_REVISION = "20260916_000000_merge_context_oidc_heads"
+_CONTEXT_OIDC_MERGE_SENTINEL = "codex_context_oidc_merge_applied"
 
 _LEDGER_BEHIND_SCHEMA_WARNING = (
     "Database has already retired the legacy dashboard credential columns (%s recorded it in "
     "%s), but its Alembic ledger says %s, which does not include that revision. Stamping the "
-    "ledger at it rather than replaying the chain over this schema: the replay re-creates those "
+    "ledger at its proven revision %s rather than replaying the chain over this schema: the replay re-creates those "
     "columns empty and the re-projection between them reads that emptiness as a removed "
     "password, which would clear the account row that now holds the only dashboard credential "
     "this install has."
@@ -755,9 +837,10 @@ def _pending_revisions(config: Config, current_revisions: Sequence[str], revisio
 
     script_directory = ScriptDirectory.from_config(config)
     known = _known_revisions(config)
-    resolved_current = tuple(_remapped(item) for item in current_revisions)
-    if any(item not in known for item in resolved_current):
+    mapped = {_remapped(item) for item in current_revisions}
+    if any(item not in known for item in mapped):
         return frozenset()
+    resolved_current = _resolve_remapped_revisions(script_directory, current_revisions)
     try:
         # Alembic annotates ``current_rev`` as ``str``, but ``command.upgrade``
         # itself hands it the migration context's *tuple* of heads and the
@@ -855,6 +938,143 @@ def _ledger_has_applied(config: Config, current_revisions: Sequence[str], revisi
     )
 
 
+def _usage_limit_schema_checkpoint(connection: Connection) -> str:
+    inspector = inspect(connection)
+    tables = _read_table_names(connection)
+    retired = _read_runtime_sentinel(connection, LEGACY_CREDENTIALS_RETIRED_SENTINEL)
+    if retired not in {None, CREDENTIAL_DROP_REVISION}:
+        raise MigrationBootstrapError("Unrecognized historical usage-limit schema: credential retirement marker")
+    expected = {
+        "dashboard_settings.password_hash",
+        "dashboard_settings.totp_secret_encrypted",
+        "dashboard_settings.totp_last_verified_step",
+    }
+    tracked = expected | {
+        feature for _, added, removed in _USAGE_LIMIT_SCHEMA_CHECKPOINTS for feature in (added + " " + removed).split()
+    }
+    actual: set[str] = set()
+    for feature in tracked:
+        table, separator, name = feature.replace("@", ".").partition(".")
+        if feature == "legacy_credentials_retired":
+            if retired is not None:
+                actual.add(feature)
+        elif table in tables and (
+            not separator
+            or (
+                name in _read_index_names_for_drift(connection, table)
+                if "@" in feature
+                else name in {column["name"] for column in inspector.get_columns(table)}
+            )
+        ):
+            actual.add(feature)
+    for checkpoint, added, removed in _USAGE_LIMIT_SCHEMA_CHECKPOINTS:
+        expected.update(added.split())
+        expected.difference_update(removed.split())
+        if actual == expected:
+            return checkpoint
+    # Complete upstream tables, columns and credential retirement prove this
+    # checkpoint independently of performance indexes. Leave index drift to
+    # the existing schema check; it must not turn a canonical restart into a
+    # historical-schema repair or a startup failure.
+    if {feature for feature in actual if "@" not in feature} == {feature for feature in expected if "@" not in feature}:
+        return _USAGE_LIMIT_UPSTREAM_REVISION
+    raise MigrationBootstrapError(
+        f"Unrecognized historical usage-limit schema; manual intervention required markers={','.join(sorted(actual))}"
+    )
+
+
+def _prepare_usage_limit_repair_target(
+    config: Config,
+    connection: Connection,
+    current: tuple[str, ...],
+    revision: str,
+    relative_request: str | None,
+) -> str:
+    steps = ScriptDirectory.from_config(config)._upgrade_revs(revision, cast("Any", current))
+    target = steps[-1].revision.revision if steps else current[0]
+    if relative_request is not None:
+        connection.execute(
+            text(
+                f"INSERT INTO {_RUNTIME_SENTINELS_TABLE} (name, value) VALUES (:name, :value) "
+                "ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+            ),
+            [
+                {"name": _USAGE_LIMIT_REPAIR_REQUEST_SENTINEL, "value": relative_request},
+                {"name": _USAGE_LIMIT_REPAIR_TARGET_SENTINEL, "value": target},
+            ],
+        )
+    return target
+
+
+def _reconcile_usage_limit_ledger(config: Config, revision: str) -> str | None:
+    """Recover only the observed reused stamps, before ancestry can hide missing DDL.
+
+    Keep the policy columns in place and replay from the proven upstream parent.
+    The existing scalar/override migrations preserve those values. A durable
+    marker and the ledger move commit together, along with the original target
+    for relative requests whose resolution could change after that move. Each
+    new relative request during repair saves its target before Alembic runs.
+    """
+    with _sync_transaction(_required_sqlalchemy_url(config)) as connection:
+        tables = _read_table_names(connection)
+        current = _read_current_revisions_from_connection(connection) if _ALEMBIC_VERSION_TABLE in tables else ()
+        pending = _read_runtime_sentinel(connection, _USAGE_LIMIT_REPAIR_SENTINEL)
+        if pending is None and not set(current) & _USAGE_LIMIT_STAMPS:
+            return None
+        # Use Alembic's parser pattern and fit the request in the sentinel column.
+        relative_request = sha256(revision.encode()).hexdigest() if _relative_destination.match(revision) else None
+        if pending is not None:
+            if pending not in {item[0] for item in _USAGE_LIMIT_SCHEMA_CHECKPOINTS} or not _ledger_has_applied(
+                config, current, pending
+            ):
+                raise MigrationBootstrapError("Unrecognized historical usage-limit repair ledger")
+            if relative_request is None:
+                return revision
+            if relative_request == _read_runtime_sentinel(connection, _USAGE_LIMIT_REPAIR_REQUEST_SENTINEL):
+                target = _read_runtime_sentinel(connection, _USAGE_LIMIT_REPAIR_TARGET_SENTINEL)
+                if target is None:
+                    raise MigrationBootstrapError("Missing historical usage-limit repair target")
+                return target
+            return _prepare_usage_limit_repair_target(config, connection, current, revision, relative_request)
+        if len(current) != 1:
+            raise MigrationBootstrapError("Unrecognized historical usage-limit stamp combination")
+        if not {"accounts", "dashboard_settings", _RUNTIME_SENTINELS_TABLE} <= tables:
+            raise MigrationBootstrapError("Unrecognized historical usage-limit schema: required tables missing")
+
+        columns = {column["name"] for column in inspect(connection).get_columns("accounts")}
+        scalar = {"usage_limit_enabled", "usage_limit_percent"}
+        overrides = {"usage_limit_5h_percent", "usage_limit_weekly_percent"}
+        has_overrides = overrides <= columns
+        if (
+            not scalar <= columns
+            or (bool(columns & overrides) and not has_overrides)
+            or (current[0] == _USAGE_LIMIT_SCALAR_REVISION and has_overrides)
+            or (current[0] in {_USAGE_LIMIT_OVERRIDE_REVISION, _USAGE_LIMIT_REVIEW_REVISION} and not has_overrides)
+        ):
+            raise MigrationBootstrapError("Unrecognized historical usage-limit policy columns")
+
+        checkpoint = _usage_limit_schema_checkpoint(connection)
+        if checkpoint == _USAGE_LIMIT_UPSTREAM_REVISION:
+            if has_overrides or current[0] == _USAGE_LIMIT_SCALAR_REVISION:
+                return None
+        elif current[0] not in {_USAGE_LIMIT_SCALAR_REVISION, _USAGE_LIMIT_OVERRIDE_REVISION}:
+            raise MigrationBootstrapError("Unrecognized historical usage-limit merge schema")
+
+        # Resolve relative targets against the original ledger before moving it.
+        target = _prepare_usage_limit_repair_target(config, connection, current, revision, relative_request)
+        _ensure_alembic_version_table_capacity_for_connection(connection, required_length=len(checkpoint))
+        connection.execute(
+            text(f"INSERT INTO {_RUNTIME_SENTINELS_TABLE} (name, value) VALUES (:name, :value)"),
+            {"name": _USAGE_LIMIT_REPAIR_SENTINEL, "value": checkpoint},
+        )
+        connection.execute(
+            text(f"UPDATE {_ALEMBIC_VERSION_TABLE} SET {_ALEMBIC_VERSION_COLUMN} = :revision"),
+            {"revision": checkpoint},
+        )
+    logger.warning("Reconciled historical usage-limit ledger stamp=%s upstream=%s", current[0], checkpoint)
+    return target
+
+
 def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     """Re-stamp a ledger that sits below a schema which already retired the credentials.
 
@@ -863,7 +1083,9 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     reached, rather than replayed. The evidence is the marker
     ``CREDENTIAL_DROP_REVISION`` writes into ``runtime_sentinels``, and only
     that revision writes it (its downgrade removes it again), so the marker
-    means the three columns are gone -- whatever the ledger says. A ledger that
+    means the three columns are gone -- whatever the ledger says. The context
+    merge has its own marker, which proves both branches were applied and is
+    removed on downgrade; when present, recover that merge instead. A ledger that
     disagrees has been lost, rewound or restored from a partial backup, and it
     is the ledger that is wrong.
 
@@ -894,13 +1116,17 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     with _sync_connection(sync_database_url) as connection:
         has_ledger = _ALEMBIC_VERSION_TABLE in _read_table_names(connection)
         marker = _read_runtime_sentinel(connection, LEGACY_CREDENTIALS_RETIRED_SENTINEL)
+        context_marker = _read_runtime_sentinel(connection, _CONTEXT_OIDC_MERGE_SENTINEL)
         current_revisions = _read_current_revisions_from_connection(connection) if has_ledger else ()
 
     if marker is None:
         return None
     if any(revision not in _known_revisions(config) for revision in current_revisions):
         return None
-    if current_revisions and _ledger_has_applied(config, current_revisions, CREDENTIAL_DROP_REVISION):
+    recovery_revision = (
+        CONTEXT_OIDC_MERGE_REVISION if context_marker == CONTEXT_OIDC_MERGE_REVISION else CREDENTIAL_DROP_REVISION
+    )
+    if current_revisions and _ledger_has_applied(config, current_revisions, recovery_revision):
         return None
 
     logger.warning(
@@ -908,17 +1134,35 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
         marker,
         _RUNTIME_SENTINELS_TABLE,
         ",".join(current_revisions) if current_revisions else f"no {_ALEMBIC_VERSION_TABLE} table",
+        recovery_revision,
     )
     _ensure_alembic_version_table_capacity(config)
-    command.stamp(config, CREDENTIAL_DROP_REVISION)
-    return CREDENTIAL_DROP_REVISION
+    command.stamp(config, recovery_revision)
+    return recovery_revision
+
+
+DATABASE_RECOVERY_DOCS_URL = (
+    "https://soju06.github.io/codex-lb/database/#recovering-an-image-rollback-with-an-unknown-revision"
+)
+
+
+def schema_ahead_recovery_hint() -> str:
+    return (
+        "Deploy a matching or newer image, or use a build containing the required migrations for a reviewed "
+        "Alembic downgrade. For an image rollback only after verifying schema and data compatibility with the "
+        "rollback image, ensuring migration transactions have ended, and preserving a recoverable database backup "
+        "and encryption key: run `python -m app.db.migrate stamp <revision>` from a build containing both the "
+        "recorded and target revisions, against the same database. Stamping only changes migration metadata; "
+        "it does not roll back schema or data. See the published recovery guide at "
+        f"{DATABASE_RECOVERY_DOCS_URL} for recovery preconditions and verification."
+    )
 
 
 def _schema_ahead_error(state: MigrationState) -> MigrationBootstrapError:
     return MigrationBootstrapError(
         f"Database schema revision(s) {','.join(state.unknown_revisions)} are not known to this build "
         f"(head={state.head_revision}); the schema was likely migrated by a newer version. "
-        "Deploy a matching or newer image, or run an Alembic downgrade to a revision this build knows."
+        f"{schema_ahead_recovery_hint()}"
     )
 
 
@@ -957,11 +1201,33 @@ def _run_upgrade_locked(
     if state_before.is_ahead:
         raise _schema_ahead_error(state_before)
 
+    # An earlier bundle build could stamp this join without applying the
+    # overflow branch. Replaying later migrations over it can partially
+    # mutate the database before failing to create the pins index.
+    if state_before.current_revision == "20260908_010000_merge_account_bundle_and_subscription_overflow_heads":
+        with _sync_connection(_required_sqlalchemy_url(config)) as connection:
+            tables = _read_table_names(connection)
+            if "model_source_pins" not in tables and "dashboard_scim_tokens" not in tables:
+                raise MigrationBootstrapError(
+                    "The account-bundle revision is recorded but both the overflow and SCIM tables are missing. "
+                    "Restore the backup taken before the incompatible bundle upgrade, then upgrade with this build."
+                )
+
+    reconciled_target = _reconcile_usage_limit_ledger(config, revision)
+    if reconciled_target is not None:
+        revision = reconciled_target
+        state_before = inspect_migration_state(database_url)
+
     # Post-acquire re-check: a peer holding the lock first may already have
     # migrated to head. When alembic_version exists the legacy bootstrap never
     # stamps, and current == head means no legacy remap is pending, so skipping
     # is safe and lets the losing replica complete startup successfully.
-    if revision == "head" and state_before.has_alembic_version_table and not state_before.needs_upgrade:
+    if (
+        reconciled_target is None
+        and revision == "head"
+        and state_before.has_alembic_version_table
+        and not state_before.needs_upgrade
+    ):
         logger.info(
             "Database schema already at Alembic head revision=%s; skipping upgrade "
             "(migrations were applied by this or another replica)",
@@ -1002,6 +1268,30 @@ def _run_upgrade_locked(
 
     sync_database_url = _required_sqlalchemy_url(config)
     current_revision = _read_current_revision(sync_database_url)
+    repair_complete = reconciled_target is not None and (
+        current_revision == _head_revision(config) or current_revision in _USAGE_LIMIT_STAMPS
+    )
+    if repair_complete and current_revision == _USAGE_LIMIT_SCALAR_REVISION:
+        with _sync_connection(sync_database_url) as connection:
+            # An override history can deliberately stop at the scalar target
+            # while retaining its saved overrides. Keep its provenance until
+            # the ordinary ledger reaches the override revision again.
+            repair_complete = "usage_limit_5h_percent" not in {
+                column["name"] for column in inspect(connection).get_columns("accounts")
+            }
+    if reconciled_target is not None:
+        # A successful command consumes the saved request even if the repair
+        # checkpoint is still needed for later upgrades.
+        names = [_USAGE_LIMIT_REPAIR_REQUEST_SENTINEL, _USAGE_LIMIT_REPAIR_TARGET_SENTINEL]
+        if repair_complete:
+            names.append(_USAGE_LIMIT_REPAIR_SENTINEL)
+        with _sync_transaction(sync_database_url) as connection:
+            connection.execute(
+                text(f"DELETE FROM {_RUNTIME_SENTINELS_TABLE} WHERE name IN :names").bindparams(
+                    bindparam("names", expanding=True)
+                ),
+                {"names": names},
+            )
 
     if bootstrap_result.unknown_migrations:
         logger.warning(
@@ -1178,6 +1468,16 @@ def _parse_args() -> argparse.Namespace:
     stamp_parser = subparsers.add_parser("stamp", help="Set current revision without running migrations.")
     stamp_parser.add_argument("revision")
 
+    compact_parser = subparsers.add_parser("compact", help="Plan or execute safe file-backed SQLite compaction.")
+    compact_mode = compact_parser.add_mutually_exclusive_group(required=True)
+    compact_mode.add_argument("--dry-run", action="store_true", help="Report reclaimable space without mutation.")
+    compact_mode.add_argument("--execute", action="store_true", help="Build, verify, and install a compacted database.")
+    compact_parser.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="Acknowledge that every codex-lb replica using the database is stopped.",
+    )
+
     return parser.parse_args()
 
 
@@ -1186,6 +1486,14 @@ def main() -> None:
     database_url = get_settings().database_url if args.db_url is None else args.db_url
 
     if args.command == "upgrade":
+        log_config = build_log_config()
+        root_config = log_config["root"]
+        assert isinstance(root_config, dict)
+        root_config["level"] = "WARNING"
+        log_config["loggers"] = {
+            name: {"level": "INFO"} for name in (__name__, "app.db.migration_progress", "app.db.migration_lock")
+        }
+        dictConfig(log_config)
         result = run_upgrade(
             database_url,
             args.revision,
@@ -1222,6 +1530,30 @@ def main() -> None:
     if args.command == "stamp":
         stamp_revision(database_url, args.revision)
         print(f"stamped={args.revision}")
+        return
+
+    if args.command == "compact":
+        from app.db.compact import execute_sqlite_compaction, plan_sqlite_compaction
+
+        if args.dry_run:
+            plan = plan_sqlite_compaction(database_url)
+            print(f"source={plan.source}")
+            print(f"source_bytes={plan.source_bytes}")
+            print(f"page_size={plan.page_size}")
+            print(f"page_count={plan.page_count}")
+            print(f"freelist_pages={plan.freelist_pages}")
+            print(f"reclaimable_bytes={plan.reclaimable_bytes}")
+            print(f"auto_vacuum={plan.auto_vacuum}")
+            print(f"free_bytes={plan.free_bytes}")
+            print(f"required_free_bytes={plan.required_free_bytes}")
+            return
+        outcome = execute_sqlite_compaction(
+            database_url,
+            confirm_stopped=bool(args.confirm_stopped),
+        )
+        print(f"backup={outcome.backup}")
+        print(f"source_bytes_after={outcome.source_bytes_after}")
+        print(f"reclaimed_bytes={outcome.reclaimed_bytes}")
         return
 
     if args.command == "wait-for-head":

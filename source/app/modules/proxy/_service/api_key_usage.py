@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from typing import Any, Protocol, cast
 
 import anyio
@@ -43,6 +43,7 @@ _API_KEY_RESERVATION_HEARTBEAT_SECONDS = 300.0
 _STREAM_API_KEY_RELEASE_RETRY_BASE_SECONDS = 0.1
 _STREAM_API_KEY_RELEASE_RETRY_MAX_SECONDS = 5.0
 _STREAM_API_KEY_RELEASE_RETRY_MAX_CONCURRENCY = 4
+_STREAM_API_KEY_CHARGE_WAIT_SECONDS = 1.0
 
 
 def _service_api_keys_service() -> type[ApiKeysService]:
@@ -128,6 +129,7 @@ class _ApiKeyUsageMixin:
         request_model: str | None,
         request_service_tier: str | None,
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+        request_model_priced: bool | None = None,
     ) -> ApiKeyUsageReservationData | None:
         if api_key is None:
             return None
@@ -142,6 +144,7 @@ class _ApiKeyUsageMixin:
                         request_model=request_model,
                         request_service_tier=request_service_tier,
                         request_usage_budget=request_usage_budget,
+                        request_model_priced=request_model_priced,
                     )
                 except ApiKeyRateLimitExceededError as exc:
                     message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."
@@ -160,6 +163,27 @@ class _ApiKeyUsageMixin:
             async with proxy._repo_factory() as repos:
                 service = _service_api_keys_service()(repos.api_keys)
                 await service.release_usage_reservation(reservation.reservation_id)
+
+    async def _extend_websocket_reservation(
+        self,
+        reservation: ApiKeyUsageReservationData | None,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None,
+    ) -> None:
+        if reservation is None:
+            return
+        proxy = cast(_ApiKeyUsageServiceProtocol, self)
+        with anyio.CancelScope(shield=True):
+            async with proxy._repo_factory() as repos:
+                service = _service_api_keys_service()(repos.api_keys)
+                await service.extend_usage_reservation(
+                    reservation.reservation_id,
+                    request_model=request_model,
+                    request_service_tier=request_service_tier,
+                    request_usage_budget=request_usage_budget,
+                )
 
     async def _release_websocket_request_state_reservation(
         self,
@@ -236,8 +260,11 @@ class _ApiKeyUsageMixin:
         with anyio.CancelScope(shield=True):
             while penalties:
                 penalty = penalties.pop(0)
+                error = penalty.error_at_settlement(clock_for(self).time())
+                if error is None:
+                    continue
                 apply_task = scheduler_for(self).create_task(
-                    proxy._handle_stream_error(penalty.account, penalty.error, penalty.code)
+                    proxy._handle_stream_error(penalty.account, error, penalty.code)
                 )
                 while True:
                     try:
@@ -407,6 +434,9 @@ class _ApiKeyUsageMixin:
         input_tokens = usage.input_tokens if usage else None
         output_tokens = usage.output_tokens if usage else None
         cached_input_tokens = usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else 0
+        cache_write_input_tokens = (
+            usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else 0
+        )
         model_name = api_key_reservation.model or (getattr(response, "model", None) or "")
         response_service_tier = _service_tier_from_response(response)
         service_tier = (
@@ -430,6 +460,7 @@ class _ApiKeyUsageMixin:
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             cached_input_tokens=cached_input_tokens or 0,
+                            cache_write_input_tokens=cache_write_input_tokens or 0,
                             service_tier=service_tier,
                         )
                     else:
@@ -455,6 +486,9 @@ class _ApiKeyUsageMixin:
                         get_request_id(),
                         exc_info=True,
                     )
+
+                    # The durable reservation stays accounted for until stale
+                    # reclamation. Do not retain an endless task per failed request.
                 raise ProxyResponseError(
                     502,
                     openai_error(
@@ -480,6 +514,7 @@ class _ApiKeyUsageMixin:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         request_id: str,
+        wait_for_settlement: bool = False,
     ) -> bool:
         """Transfer captured image usage to tracked reservation settlement."""
         has_usage = input_tokens is not None or output_tokens is not None
@@ -496,6 +531,7 @@ class _ApiKeyUsageMixin:
             reservation,
             settlement,
             request_id=request_id,
+            wait_for_settlement=wait_for_settlement,
         )
 
     async def _settle_stream_api_key_usage(
@@ -515,6 +551,40 @@ class _ApiKeyUsageMixin:
         model_name = api_key_reservation.model or settlement.model or ""
         proxy = cast(_ApiKeyUsageServiceProtocol, self)
         scheduler = scheduler_for(self)
+        input_tokens = settlement.input_tokens
+        output_tokens = settlement.output_tokens
+        cached_input_tokens = settlement.cached_input_tokens
+        service_tier = settlement.service_tier
+        retry_failed_usage = settlement.status == "error" and bool(input_tokens or output_tokens)
+
+        async def _charge_failed_usage(api_keys_service: ApiKeysService) -> bool:
+            settled = await api_keys_service.fail_usage_reservation(
+                reservation_id,
+                model=model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                service_tier=service_tier,
+            )
+            if not settled:
+                logger.error(
+                    "Reported stream usage could not be charged: reservation unavailable "
+                    "key_id=%s request_id=%s reservation_id=%s input_tokens=%s output_tokens=%s",
+                    api_key.id,
+                    request_id,
+                    reservation_id,
+                    input_tokens,
+                    output_tokens,
+                )
+            return settled
+
+        async def _retry_charge_failed_usage() -> bool:
+            return await self._retry_stream_api_key_persistence(
+                _charge_failed_usage,
+                action="settle reported usage for",
+                api_key=api_key,
+                request_id=request_id,
+            )
 
         async def _release_ordering_sensitive_fallback() -> bool:
             fallback_task = scheduler.create_task(
@@ -536,6 +606,8 @@ class _ApiKeyUsageMixin:
             return fallback_task.result()
 
         async def _settle_once() -> bool:
+            if retry_failed_usage:
+                return await _retry_charge_failed_usage()
             try:
                 async with proxy._repo_factory() as repos:
                     api_keys_service = _service_api_keys_service()(repos.api_keys)
@@ -550,6 +622,7 @@ class _ApiKeyUsageMixin:
                             input_tokens=settlement.input_tokens,
                             output_tokens=settlement.output_tokens,
                             cached_input_tokens=settlement.cached_input_tokens or 0,
+                            cache_write_input_tokens=settlement.cache_write_input_tokens or 0,
                             service_tier=settlement.service_tier,
                         )
                     else:
@@ -588,20 +661,19 @@ class _ApiKeyUsageMixin:
             api_key=api_key,
             api_key_reservation=api_key_reservation,
             request_id=request_id,
-            # Ordering-sensitive settlement performs one immediate fallback,
-            # but the tracker must still own retrying release if both attempts
-            # fail after ownership has transferred from the request finalizer.
-            release_on_failure=True,
+            retry_settlement=_retry_charge_failed_usage if retry_failed_usage else None,
         )
         if wait_for_settlement:
-            # Ordering-sensitive callers (websocket account-health paths) must
-            # commit the settlement before load-balancer health writes; they
-            # opt into waiting while everything else stays detached.
+            # Health writes still require confirmation. If charging takes
+            # longer than this wait, its tracked retry keeps ownership.
             settlement_committed = False
+            clock = clock_for(self)
+            deadline = clock.monotonic() + _STREAM_API_KEY_CHARGE_WAIT_SECONDS if retry_failed_usage else None
             with anyio.CancelScope(shield=True):
                 while True:
                     try:
-                        settlement_committed = await wait_on_shared_future(task)
+                        timeout = None if deadline is None else max(0.0, deadline - clock.monotonic())
+                        settlement_committed = await wait_on_shared_future(task, timeout=timeout, scheduler=scheduler)
                         break
                     except asyncio.CancelledError:
                         # Caller cancellation must not race fallback release
@@ -620,7 +692,7 @@ class _ApiKeyUsageMixin:
         api_key: ApiKeyData,
         api_key_reservation: ApiKeyUsageReservationData,
         request_id: str,
-        release_on_failure: bool = True,
+        retry_settlement: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         proxy = cast(_ApiKeyUsageServiceProtocol, self)
         proxy._background_cleanup_tasks.add(cast(asyncio.Task[None], task))
@@ -633,6 +705,10 @@ class _ApiKeyUsageMixin:
                 retry_persistence_failures=True,
             )
 
+        async def _resume_settlement() -> None:
+            if retry_settlement is not None:
+                await retry_settlement()
+
         def _settlement_done(done_task: asyncio.Task[bool]) -> None:
             proxy._background_cleanup_tasks.discard(cast(asyncio.Task[None], done_task))
             try:
@@ -643,11 +719,18 @@ class _ApiKeyUsageMixin:
                     api_key.id,
                     request_id,
                 )
-                self._schedule_cancel_safe_cleanup(
-                    _release_after_failed_settlement(),
-                    action="release_stream_api_key_reservation_after_cancelled_settlement",
-                    request_id=request_id,
-                )
+                if retry_settlement is not None:
+                    self._schedule_cancel_safe_cleanup(
+                        _resume_settlement(),
+                        action="stream-api-key-settle-retry-charge",
+                        request_id=request_id,
+                    )
+                else:
+                    self._schedule_cancel_safe_cleanup(
+                        _release_after_failed_settlement(),
+                        action="release_stream_api_key_reservation_after_cancelled_settlement",
+                        request_id=request_id,
+                    )
             except Exception as exc:
                 logger.warning(
                     "Stream API key settlement task failed key_id=%s request_id=%s",
@@ -656,7 +739,7 @@ class _ApiKeyUsageMixin:
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
             else:
-                if not settled and release_on_failure:
+                if not settled and retry_settlement is None:
                     self._schedule_cancel_safe_cleanup(
                         _release_after_failed_settlement(),
                         action="release_stream_api_key_reservation_after_failed_settlement",
@@ -700,6 +783,27 @@ class _ApiKeyUsageMixin:
         request_id: str,
         retry_persistence_failures: bool = False,
     ) -> bool:
+        async def release(api_keys_service: ApiKeysService) -> bool:
+            await api_keys_service.release_usage_reservation(api_key_reservation.reservation_id)
+            return True
+
+        return await self._retry_stream_api_key_persistence(
+            release,
+            action="release",
+            api_key=api_key,
+            request_id=request_id,
+            retry_persistence_failures=retry_persistence_failures,
+        )
+
+    async def _retry_stream_api_key_persistence(
+        self,
+        operation: Callable[[ApiKeysService], Awaitable[bool]],
+        *,
+        action: str,
+        api_key: ApiKeyData,
+        request_id: str,
+        retry_persistence_failures: bool = True,
+    ) -> bool:
         proxy = cast(_ApiKeyUsageServiceProtocol, self)
         retry_attempt = 1
         retry_delay_seconds = _STREAM_API_KEY_RELEASE_RETRY_BASE_SECONDS
@@ -712,22 +816,21 @@ class _ApiKeyUsageMixin:
                 with anyio.CancelScope(shield=True):
                     async with proxy._repo_factory() as repos:
                         api_keys_service = _service_api_keys_service()(repos.api_keys)
-                        await api_keys_service.release_usage_reservation(
-                            api_key_reservation.reservation_id,
-                        )
-                return True
+                        return await operation(api_keys_service)
             except Exception:
                 if not retry_persistence_failures:
                     logger.warning(
-                        "Failed to release stream API key reservation key_id=%s request_id=%s",
+                        "Failed to %s stream API key reservation key_id=%s request_id=%s",
+                        action,
                         api_key.id,
                         request_id,
                         exc_info=True,
                     )
                     return False
                 logger.warning(
-                    "Failed to release stream API key reservation key_id=%s request_id=%s "
+                    "Failed to %s stream API key reservation key_id=%s request_id=%s "
                     "retry_attempt=%d retry_delay_seconds=%.2f",
+                    action,
                     api_key.id,
                     request_id,
                     retry_attempt,

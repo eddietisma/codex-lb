@@ -17,14 +17,52 @@ import {
   probeAccount,
   reactivateAccount,
   setAccountAlias,
+  setAccountSubscriptionInfo,
   updateAccount,
   updateAccountLimitWarmup,
   updateAccountRoutingPolicy,
+  updateAccountUsageLimit,
 } from "@/features/accounts/api";
 import type {
   AccountRoutingPolicy,
+  AccountSubscriptionInfoRequest,
+  AccountSummary,
+  AccountUsageLimitUpdateRequest,
+  AccountUsageLimitUpdateResponse,
   AccountUsageResetConsumeResponse,
 } from "@/features/accounts/schemas";
+import type { DashboardOverview } from "@/features/dashboard/schemas";
+import type { RedeemAllResult } from "@/features/accounts/redeem-all";
+
+// Patch the acknowledged policy into every cached account list so an older read cannot show the
+// previous policy. Until a refetch returns the server's evaluation, an enabled policy reads as
+// unavailable rather than keeping a stale "available" state.
+function reconcileUsageLimitCaches(
+  queryClient: ReturnType<typeof useQueryClient>,
+  policy: AccountUsageLimitUpdateResponse,
+) {
+  const patch = <T extends { accounts: AccountSummary[] }>(current: T | undefined) =>
+    current && {
+      ...current,
+      accounts: current.accounts.map((account) =>
+        account.accountId === policy.accountId
+          ? {
+              ...account,
+              usageLimitEnabled: policy.enabled,
+              usageLimitPercent: policy.percent,
+              usageLimit5HPercent: policy.percent5H,
+              usageLimitWeeklyPercent: policy.percentWeekly,
+              effectiveLimitPrimary: undefined,
+              effectiveLimitSecondary: undefined,
+              effectiveLimitMonthly: undefined,
+              usageLimitState: policy.enabled ? "data_unavailable" : "disabled",
+            }
+          : account,
+      ),
+    };
+  queryClient.setQueryData<{ accounts: AccountSummary[] }>(["accounts", "list"], patch);
+  queryClient.setQueriesData<DashboardOverview>({ queryKey: ["dashboard", "overview"] }, patch);
+}
 
 async function invalidateAccountRelatedQueries(queryClient: ReturnType<typeof useQueryClient>, accountId?: string) {
   const invalidations = [
@@ -39,6 +77,7 @@ async function invalidateAccountRelatedQueries(queryClient: ReturnType<typeof us
     invalidations.push(queryClient.invalidateQueries({ queryKey: ["accounts", "trends"] }));
     invalidations.push(queryClient.invalidateQueries({ queryKey: ["accounts", "usage-reset-credits"] }));
   }
+  invalidations.push(queryClient.invalidateQueries({ queryKey: ["usage"] }));
   await Promise.all(invalidations);
 }
 
@@ -78,6 +117,9 @@ export function useAccountMutations() {
     accountId: string;
     redeemRequestId: string;
   } | null>(null);
+  // Per-account request IDs for redeem-all, kept until that account's redeem
+  // succeeds so a retry after a lost response cannot consume a second credit.
+  const redeemAllRequestIdsRef = useRef<Map<string, string>>(new Map());
 
   const importMutation = useMutation({
     mutationFn: importAccount,
@@ -112,6 +154,12 @@ export function useAccountMutations() {
     },
   });
 
+  const subscriptionInfoMutation = useMutation({
+    mutationFn: ({ accountId, payload }: { accountId: string; payload: AccountSubscriptionInfoRequest }) =>
+      setAccountSubscriptionInfo(accountId, payload),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["accounts", "list"] }),
+  });
+
   const setAliasMutation = useMutation({
     mutationFn: ({ accountId, alias }: { accountId: string; alias: string | null }) =>
       setAccountAlias(accountId, alias),
@@ -137,10 +185,16 @@ export function useAccountMutations() {
   });
 
   const probeMutation = useMutation({
-    mutationFn: ({ accountId, model }: { accountId: string; model?: string }) =>
-      probeAccount(accountId, model ? { model } : undefined),
-    onSuccess: (_data, variables) => {
-      toast.success(t("accounts.toasts.probed"));
+    mutationFn: ({ accountId, model, mode }: { accountId: string; model?: string; mode?: "wakeup" | "completion" }) =>
+      probeAccount(accountId, { ...(model ? { model } : {}), ...(mode ? { mode } : {}) }),
+    onSuccess: (data, variables) => {
+      if (data.outcome === "completed") {
+        toast.success(t("accounts.test.completed", { defaultValue: "Response completed" }));
+      } else if (data.outcome || !data.probeStatusCode || data.probeStatusCode < 200 || data.probeStatusCode >= 300) {
+        toast.error(data.errorMessage || t("accounts.toasts.probeFailed"));
+      } else {
+        toast.success(t("accounts.toasts.probed"));
+      }
       void invalidateAccountRelatedQueries(queryClient, variables.accountId);
     },
     onError: (error: Error) => {
@@ -201,6 +255,32 @@ export function useAccountMutations() {
     },
   });
 
+  const usageLimitMutation = useMutation({
+    // Every control shares these caches, so policy writes run one at a time.
+    scope: { id: "account-usage-limit" },
+    mutationFn: ({ accountId, update }: { accountId: string; update: AccountUsageLimitUpdateRequest }) =>
+      updateAccountUsageLimit(accountId, update),
+    onSuccess: async (data) => {
+      // Cancel in-flight reads, including inactive ones that invalidation leaves running, so an
+      // older response cannot overwrite the acknowledged policy.
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: ["accounts", "list"] }),
+        queryClient.cancelQueries({ queryKey: ["dashboard", "overview"] }),
+      ]);
+      reconcileUsageLimitCaches(queryClient, data);
+      const removed = data.percent === null && data.percent5H === null && data.percentWeekly === null;
+      toast.success(t(
+        removed
+          ? "accounts.toasts.usageLimitRemoved"
+          : data.enabled ? "accounts.toasts.usageLimitEnabled" : "accounts.toasts.usageLimitDisabled",
+      ));
+      void invalidateAccountRelatedQueries(queryClient, data.accountId);
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || t("accounts.toasts.usageLimitUpdateFailed"));
+    },
+  });
+
   const exportAuthMutation = useMutation({
     mutationFn: exportAccountAuth,
     onSuccess: () => {
@@ -242,19 +322,82 @@ export function useAccountMutations() {
     },
   });
 
+  // Redeems each account's own soonest-expiring credit through the same
+  // per-account endpoint as the single-account action, one account at a time, so
+  // one failing account never hides the accounts that did redeem.
+  const redeemAllResetCreditsMutation = useMutation({
+    mutationFn: async (accountIds: string[]): Promise<RedeemAllResult[]> => {
+      const results: RedeemAllResult[] = [];
+      for (const accountId of accountIds) {
+        try {
+          const redeemRequestId = redeemAllRequestIdsRef.current.get(accountId) ?? createRedeemRequestId();
+          redeemAllRequestIdsRef.current.set(accountId, redeemRequestId);
+          const response = await consumeRateLimitResetCredit(accountId, { redeemRequestId });
+          // The request either consumed a credit or was answered definitively, so
+          // the pinned ID is no longer needed.
+          redeemAllRequestIdsRef.current.delete(accountId);
+          if (response.code === "no_credit") {
+            results.push({ accountId, ok: false, error: t("accounts.toasts.noUsageResetCredits") });
+            continue;
+          }
+          if (response.code === "nothing_to_reset") {
+            results.push({ accountId, ok: false, error: t("accounts.toasts.nothingToReset") });
+            continue;
+          }
+          if (response.code !== "reset") {
+            const error = response.code === "already_redeemed"
+              ? t("accounts.toasts.usageResetAlreadyApplied")
+              : t("accounts.toasts.resetCreditRedeemFailed");
+            results.push({ accountId, ok: false, error });
+            continue;
+          }
+          results.push({ accountId, ok: true });
+        } catch (error) {
+          results.push({
+            accountId,
+            ok: false,
+            error: error instanceof Error && error.message ? error.message : t("accounts.toasts.resetCreditRedeemFailed"),
+          });
+        }
+      }
+      return results;
+    },
+    onSuccess: (results) => {
+      const succeeded = results.filter((result) => result.ok).length;
+      const failed = results.length - succeeded;
+      if (failed === 0) {
+        toast.success(t("accounts.toasts.redeemAllSucceeded", { count: succeeded }));
+      } else if (succeeded === 0) {
+        toast.error(t("accounts.toasts.redeemAllFailed", { count: failed }));
+      } else {
+        toast.warning(t("accounts.toasts.redeemAllPartial", { succeeded, failed, total: results.length }));
+      }
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["accounts", "list"] });
+      void queryClient.invalidateQueries({ queryKey: ["accounts", "trends"] });
+      void queryClient.invalidateQueries({ queryKey: ["accounts", "reset-credits"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard", "overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard", "projections"] });
+    },
+  });
+
   return {
     importMutation,
     pauseMutation,
     resumeMutation,
     setAliasMutation,
+    subscriptionInfoMutation,
     deleteMutation,
     probeMutation,
     usageResetMutation,
     exportAuthMutation,
     limitWarmupMutation,
     routingPolicyMutation,
+    usageLimitMutation,
     updateMutation,
     resetCreditConsumeMutation,
+    redeemAllResetCreditsMutation,
   };
 }
 
@@ -301,6 +444,8 @@ export function useAccounts() {
   const accountsQuery = { data, error, isFetching, isLoading, isPending, isSuccess, refetch };
 
   const mutations = useAccountMutations();
+  const queryClient = useQueryClient();
+  const invalidateAccounts = () => invalidateAccountRelatedQueries(queryClient);
 
-  return { accountsQuery, ...mutations };
+  return { accountsQuery, invalidateAccounts, ...mutations };
 }

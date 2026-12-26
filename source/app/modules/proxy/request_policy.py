@@ -6,17 +6,17 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
-from app.core.config.settings import get_settings
+from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import OpenAIErrorEnvelope, openai_error
-from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
+from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed, ProxyUpstreamError
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.model_enforcement import parse_model_enforcement, resolve_enforced_model
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value, get_model_registry
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesReasoning,
     ResponsesRequest,
     extract_input_file_ids,
+    normalize_configuration_update_wire_reasoning_efforts,
     normalize_reasoning_aliases,
     responses_input_uses_lite_tools,
 )
@@ -31,6 +31,8 @@ from app.core.utils.request_id import get_request_id
 from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.model_sources.catalog import source_model_reasoning_levels
+from app.modules.proxy.context_codec import expand_history_input
+from app.modules.proxy.context_dispatch import context_dispatch_identity_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -45,20 +47,28 @@ _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS: frozenset[str] = frozenset({"minimal"})
 _DEFAULT_REASONING_EFFORT_FALLBACK = "low"
 
 # Client-plane reasoning efforts the reference Codex client never sends on the
-# wire. GPT-5.6 Sol/Terra advertise ``ultra`` in their catalog entries, but the
+# wire. GPT-5.6 Sol/Terra advertise ``ultra`` in their catalog entries, and the
 # official client rewrites it to ``max`` before building the Responses request
 # (``reasoning_effort_for_request`` in codex-rs ``core/src/client.rs`` at
 # rust-v0.144.1); ``ultra``'s extra effect (proactive multi-agent mode) is
-# purely client-side. Mirror that aliasing for API-key enforcement and raw
-# API callers so the upstream backend only ever sees wire-safe values.
-_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {"ultra": "max"}
+# purely client-side. Similarly, ``persistent`` is kept in local Codex CLI
+# settings and catalog entries, while the Responses API wire represents it as
+# ``disabled`` (``ModelInfo::resolve_reasoning_effort`` in codex-rs). Mirror both
+# aliases for API-key enforcement and raw API callers so the upstream backend
+# only ever sees wire-safe values.
+_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {
+    "ultra": "max",
+    "persistent": "disabled",
+}
+_REASONING_EFFORT_CLIENT_ALIASES: dict[str, str] = {"disabled": "persistent"}
 
-# Cursor exposes GPT-5 family model labels with UI suffixes such as "Extra
-# High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-5-family
+# Cursor exposes GPT family model labels with UI suffixes such as "Extra
+# High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-family
 # slug plus request fields, not those synthetic suffixes in the model name.
 # Keep this deliberately narrow: only strip known Cursor-style suffix tokens
-# from known GPT-5 base model slugs, and leave every other model untouched.
+# from known GPT base model slugs, and leave every other model untouched.
 _GPT5_ALIAS_BASE_MODELS: tuple[str, ...] = (
+    "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -112,11 +122,11 @@ def resolve_wire_reasoning_effort(effort: str) -> str:
     """Return the wire-safe value for a client-plane reasoning effort.
 
     The reference Codex client rewrites client-plane efforts (``ultra`` ->
-    ``max``) before building the upstream Responses request; every codex-lb
-    code path that builds an upstream payload directly (proxy enforcement,
-    automation compact pings) applies the same aliasing so the upstream
-    backend never sees a client-plane literal. Unknown values pass through
-    unchanged.
+    ``max``, ``persistent`` -> ``disabled``) before building the upstream
+    Responses request; every codex-lb code path that builds an upstream payload
+    directly (proxy enforcement, automation compact pings) applies the same
+    aliasing so the upstream backend never sees a client-plane literal. Unknown
+    values pass through unchanged.
     """
     return _REASONING_EFFORT_WIRE_ALIASES.get(effort.strip().lower(), effort)
 
@@ -128,8 +138,6 @@ def validate_model_access(api_key: ApiKeyData | None, model: str | None) -> None
         return
     allowed_models = {resolve_model_alias(allowed_model) for allowed_model in api_key.allowed_models}
     effective_model = resolve_model_alias(model)
-    if parse_model_enforcement(api_key.enforced_model).redirects:
-        effective_model = resolve_model_alias(resolve_enforced_model(api_key.enforced_model, effective_model))
     if model is None or effective_model in allowed_models:
         return
     raise ProxyModelNotAllowed(f"This API key does not have access to model '{model}'")
@@ -142,7 +150,8 @@ def validate_reasoning_effort_access(api_key: ApiKeyData | None, effort: str | N
     if allowed_reasoning_efforts is None or effort is None:
         return
     normalized_effort = effort.strip().lower()
-    if normalized_effort in allowed_reasoning_efforts:
+    client_effort = _REASONING_EFFORT_CLIENT_ALIASES.get(normalized_effort, normalized_effort)
+    if client_effort in allowed_reasoning_efforts or normalized_effort in allowed_reasoning_efforts:
         return
     logger.info(
         "api_key_reasoning_effort_not_allowed request_id=%s key_id=%s reasoning_effort=%s",
@@ -156,19 +165,11 @@ def validate_reasoning_effort_access(api_key: ApiKeyData | None, effort: str | N
     )
 
 
-def _client_configuration_update_effort(input_value: JsonValue | None) -> str | None:
-    """Return the effort from the last ``configuration_update`` input item.
-
-    Mid-conversation effort changes arrive as ``configuration_update`` input
-    items while the request-level ``reasoning.effort`` stays stable so the
-    prompt prefix remains cacheable (OpenAI reasoning guide, "Change
-    reasoning mid-conversation"). An update applies from its position
-    onward, so the last one in the input is the client's effective
-    selection.
-    """
+def _client_configuration_update_efforts(input_value: JsonValue | None) -> list[str]:
+    """Return explicit effort updates in input order."""
+    efforts: list[str] = []
     if not is_json_list(input_value):
-        return None
-    effort: str | None = None
+        return efforts
     for item in input_value:
         if not is_json_mapping(item) or item.get("type") != "configuration_update":
             continue
@@ -177,27 +178,21 @@ def _client_configuration_update_effort(input_value: JsonValue | None) -> str | 
             continue
         item_effort = item_reasoning.get("effort")
         if isinstance(item_effort, str) and item_effort.strip():
-            effort = item_effort.strip().lower()
-    return effort
+            efforts.append(item_effort.strip().lower())
+    return efforts
 
 
 def _client_reasoning_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Return the effort selected by the client before wire normalization.
 
-    A ``configuration_update`` input item is the client's most recent
-    selection and outranks everything on the request itself: the upstream
-    keeps the request-level ``reasoning.effort`` stable while an update
-    overrides the effort from its position onward.
+    An effort in an input item is handled separately. This reads the
+    request-level selection before any configuration update applies.
 
     Cursor encodes its effort in an accepted model alias, where ``xhigh`` is
     later lowered to the upstream's ``high`` value. API-key policies are an
     operator-facing client-plane control, so they must compare against the
     original selection rather than that wire representation.
     """
-    update_effort = _client_configuration_update_effort(payload.input)
-    if update_effort is not None:
-        return update_effort
-
     model_effort = _client_reasoning_effort_from_model(payload.model)
     if model_effort is not None:
         return model_effort
@@ -229,6 +224,18 @@ def _client_reasoning_effort_from_provider_aliases(
     return None
 
 
+def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Cache the last explicit configuration update effort on ``payload`` before input trimming."""
+    update_effort = payload._codex_lb_configuration_update_effort
+    if update_effort is None:
+        # Owner-forwarded requests are reparsed without private policy state.
+        update_efforts = _client_configuration_update_efforts(payload.input)
+        if update_efforts:
+            update_effort = update_efforts[-1]
+            payload._codex_lb_configuration_update_effort = update_effort
+    return update_effort
+
+
 def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Return the effective client effort for observability consumers.
 
@@ -240,7 +247,7 @@ def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompact
     sent upstream (alias materialization, enforcement and the
     unsupported-effort fallback all land there).
     """
-    update_effort = payload._codex_lb_configuration_update_effort
+    update_effort = retain_configuration_update_effort(payload)
     if update_effort is None:
         return payload.reasoning.effort if payload.reasoning else None
     normalized_effort = update_effort.strip().lower()
@@ -269,7 +276,7 @@ def _materialize_provider_reasoning_effort(
 
 def _client_reasoning_effort_from_model(model: str | None) -> str | None:
     alias = _resolve_model_alias_parts(model)
-    if alias is not None and alias[1] is not None:
+    if alias is not None:
         normalized_model = model.strip().lower() if isinstance(model, str) else ""
         suffix = normalized_model[len(alias[0]) + 1 :]
         tokens = {token for token in suffix.split("-") if token}
@@ -339,9 +346,38 @@ def apply_api_key_enforcement(
     equal the enforced value (including after ``fast`` canonicalizes to
     ``priority``).
     """
-    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or _client_reasoning_effort(payload)
+    context_identity = context_dispatch_identity_for_request(payload) if isinstance(payload, ResponsesRequest) else None
+    try:
+        expanded_input = expand_history_input(
+            payload.input,
+            (payload.model_extra or {}).get("client_metadata"),
+            api_key,
+            trusted=payload._codex_lb_context_ciphertexts,
+            allow_cross_session=context_identity is not None and context_identity.enabled,
+        )
+    except ProxyResponseError as exc:
+        error = ProxyUpstreamError(
+            "Codex context result is invalid or outside this key's scope", code="context_result_invalid"
+        )
+        error.status_code = exc.status_code
+        raise error from None
+    if (
+        isinstance(payload, ResponsesRequest)
+        and isinstance(payload.input, list)
+        and isinstance(expanded_input, list)
+        and payload.input is payload._codex_lb_raw_tool_output_input_ref
+        and len(expanded_input) == len(payload.input)
+    ):
+        # History expansion rewrites nested tool-output content in place per index
+        # without shifting top-level items, so preserve replay-safety tracking.
+        payload._codex_lb_raw_tool_output_input_ref = expanded_input
+    payload.input = expanded_input
+    update_efforts = _client_configuration_update_efforts(payload.input)
+    update_effort = update_efforts[-1] if update_efforts else None
+    request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)
+    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or update_effort or request_reasoning_effort
+    payload._codex_lb_request_reasoning_effort = request_reasoning_effort
     payload._codex_lb_client_reasoning_effort = client_reasoning_effort
-    update_effort = _client_configuration_update_effort(payload.input)
     payload._codex_lb_configuration_update_effort = update_effort
     provider_reasoning_effort = _client_reasoning_effort_from_provider_aliases(payload)
     normalize_upstream_model_alias(payload)
@@ -352,26 +388,24 @@ def apply_api_key_enforcement(
         apply_prohibit_fast_mode(payload, prohibit_fast_mode=prohibit_fast_mode)
         return ApiKeyEnforcementResult(False, pre_normalization_effort)
 
-    enforced_model = resolve_enforced_model(api_key.enforced_model, payload.model)
-    if (
-        api_key.enforced_model
-        and enforced_model is not None
-        and (enforced_model != payload.model or ":" not in api_key.enforced_model)
-    ):
-        enforced_model_reasoning_effort = _client_reasoning_effort_from_model(enforced_model)
+    if api_key.enforced_model:
+        enforced_model_reasoning_effort = _client_reasoning_effort_from_model(api_key.enforced_model)
         requested_model = payload.model
-        if requested_model != enforced_model:
+        if requested_model != api_key.enforced_model:
             logger.info(
                 "api_key_model_enforced request_id=%s key_id=%s requested_model=%s enforced_model=%s",
                 get_request_id(),
                 api_key.id,
                 requested_model,
-                enforced_model,
+                api_key.enforced_model,
             )
-        payload.model = enforced_model
-        if enforced_model_reasoning_effort is not None and update_effort is None:
-            client_reasoning_effort = enforced_model_reasoning_effort
-            payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+        payload.model = api_key.enforced_model
+        if enforced_model_reasoning_effort is not None:
+            request_reasoning_effort = enforced_model_reasoning_effort
+            payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+            if not update_efforts:
+                client_reasoning_effort = enforced_model_reasoning_effort
+                payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         normalize_upstream_model_alias(payload)
         if (
             responses_input_uses_lite_tools(payload.input)
@@ -391,17 +425,25 @@ def apply_api_key_enforcement(
         # Update items stay verbatim on the wire, so an item that selects a
         # different effort would still apply upstream after enforcement. Fail
         # closed instead of reporting an enforced value the backend overrides.
-        if update_effort is not None and update_effort != enforced_effort:
+        conflicting_effort = next(
+            (
+                effort
+                for effort in update_efforts
+                if effort != enforced_effort and _REASONING_EFFORT_CLIENT_ALIASES.get(effort, effort) != enforced_effort
+            ),
+            None,
+        )
+        if conflicting_effort is not None:
             logger.info(
                 "api_key_reasoning_conflicts_with_update request_id=%s key_id=%s update_effort=%s enforced_effort=%s",
                 get_request_id(),
                 api_key.id,
-                update_effort,
+                conflicting_effort,
                 enforced_effort,
             )
             raise ProxyReasoningEffortNotAllowed(
                 f"This API key enforces reasoning effort '{enforced_effort}'; "
-                f"the configuration update asks for '{update_effort}'",
+                f"a configuration update asks for '{conflicting_effort}'",
                 param="reasoning.effort",
             )
         requested_effort = payload.reasoning.effort if payload.reasoning else None
@@ -409,6 +451,8 @@ def apply_api_key_enforcement(
             payload.reasoning = ResponsesReasoning(effort=api_key.enforced_reasoning_effort)
         else:
             payload.reasoning.effort = api_key.enforced_reasoning_effort
+        request_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_request_reasoning_effort = request_reasoning_effort
         client_reasoning_effort = api_key.enforced_reasoning_effort
         payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         if requested_effort != api_key.enforced_reasoning_effort:
@@ -421,6 +465,8 @@ def apply_api_key_enforcement(
             )
 
     _materialize_provider_reasoning_effort(payload, provider_reasoning_effort)
+    for effort in update_efforts:
+        validate_reasoning_effort_access(api_key, effort)
     if client_reasoning_effort is not None:
         validate_reasoning_effort_access(api_key, client_reasoning_effort)
         if (
@@ -567,6 +613,176 @@ def sanitize_source_chat_payload(
             payload.pop(key, None)
 
 
+def _is_blank_chat_reasoning_effort(value: JsonValue) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _materialize_disabled_chat_thinking(payload: dict[str, JsonValue]) -> None:
+    """Replace string ``thinking`` with canonical ``reasoning_effort: "disabled"``."""
+    for key in ("reasoning_effort", "reasoningEffort"):
+        if key in payload and _is_blank_chat_reasoning_effort(payload[key]):
+            payload.pop(key, None)
+    payload.pop("thinking", None)
+    if (
+        "reasoning_effort" not in payload
+        and "reasoningEffort" not in payload
+        and not isinstance(payload.get("reasoning"), dict)
+    ):
+        payload["reasoning_effort"] = "disabled"
+
+
+_ACTIVE_SCALAR_THINKING_STRINGS = frozenset({"enabled", "true", "on"})
+_INACTIVE_SCALAR_THINKING_STRINGS = frozenset({"disabled", "false", "off"})
+
+
+def _has_persistent_thinking_control(thinking: JsonValue) -> bool:
+    if isinstance(thinking, str) and thinking.strip().lower() == "persistent":
+        return True
+    if is_json_mapping(thinking):
+        thinking_effort = thinking.get("effort")
+        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
+            return True
+    return False
+
+
+def has_persistent_reasoning_control(payload: Mapping[str, JsonValue]) -> bool:
+    """Return whether a raw Responses/Chat dict contains any ``persistent`` reasoning control."""
+    for key in ("reasoning_effort", "reasoningEffort"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().lower() == "persistent":
+            return True
+    if _has_persistent_thinking_control(payload.get("thinking")):
+        return True
+    reasoning = payload.get("reasoning")
+    if is_json_mapping(reasoning):
+        reasoning_effort = reasoning.get("effort")
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "persistent":
+            return True
+    return False
+
+
+def _align_chat_dict_thinking(payload: dict[str, JsonValue], thinking: dict[str, JsonValue], wire_effort: str) -> None:
+    thinking_effort = thinking.get("effort")
+    if _is_blank_chat_reasoning_effort(thinking_effort):
+        thinking = {**thinking}
+        thinking.pop("effort", None)
+        payload["thinking"] = thinking
+    if isinstance(thinking_effort, str) and thinking_effort.strip():
+        aligned_thinking = {**thinking, "effort": wire_effort}
+        thinking_type = aligned_thinking.get("type")
+        if isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled":
+            aligned_thinking.pop("type")
+        if aligned_thinking.get("enabled") is False:
+            aligned_thinking.pop("enabled")
+        payload["thinking"] = aligned_thinking
+        return
+    thinking_type = thinking.get("type")
+    is_inactive = thinking.get("enabled") is False or (
+        isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled"
+    )
+    selects_implicit_medium = thinking.get("enabled") is True or (
+        isinstance(thinking_type, str) and thinking_type.strip().lower() == "enabled"
+    )
+    if is_inactive or (selects_implicit_medium and wire_effort != "medium"):
+        payload.pop("thinking")
+
+
+def _align_chat_enable_thinking_and_reasoning(payload: dict[str, JsonValue], wire_effort: str) -> None:
+    if "enable_thinking" in payload:
+        if wire_effort == "medium":
+            payload["enable_thinking"] = True
+        else:
+            payload.pop("enable_thinking", None)
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        payload["reasoning"] = {**reasoning, "effort": wire_effort}
+
+
+def _align_chat_scalar_thinking_with_persistent(
+    payload: dict[str, JsonValue],
+    thinking: bool | str,
+    wire_effort: str,
+) -> None:
+    if isinstance(thinking, bool):
+        if not thinking:
+            return
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        elif wire_effort != "medium":
+            payload.pop("thinking", None)
+        return
+    normalized_thinking = thinking.strip().lower()
+    if normalized_thinking == "disabled":
+        # Preserve an explicit inactive string control alongside another effort.
+        return
+    if normalized_thinking == "persistent":
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        else:
+            payload.pop("thinking", None)
+        return
+    if normalized_thinking in _ACTIVE_SCALAR_THINKING_STRINGS:
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        elif wire_effort != "medium":
+            payload.pop("thinking", None)
+
+
+def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> None:
+    """Rewrite client-plane ``persistent`` controls to wire ``disabled`` and align retained aliases."""
+    if not has_persistent_reasoning_control(payload):
+        return
+    probe: dict[str, JsonValue] = dict(payload)
+    normalize_reasoning_aliases(probe)
+    probe_reasoning = probe.get("reasoning")
+    selected_effort = probe_reasoning.get("effort") if isinstance(probe_reasoning, dict) else None
+    wire_effort = (
+        resolve_wire_reasoning_effort(selected_effort)
+        if isinstance(selected_effort, str) and selected_effort.strip()
+        else "disabled"
+    )
+    for key in ("reasoning_effort", "reasoningEffort"):
+        if key in payload:
+            if _is_blank_chat_reasoning_effort(payload[key]):
+                payload.pop(key, None)
+            else:
+                payload[key] = wire_effort
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        _align_chat_dict_thinking(payload, thinking, wire_effort)
+    elif isinstance(thinking, (bool, str)):
+        _align_chat_scalar_thinking_with_persistent(payload, thinking, wire_effort)
+    _align_chat_enable_thinking_and_reasoning(payload, wire_effort)
+
+
+def _align_chat_enforced_aliases(payload: dict[str, JsonValue], enforced_effort: str) -> None:
+    """Align caller-supplied chat aliases onto an API key's enforced effort."""
+    if "reasoningEffort" in payload:
+        payload["reasoningEffort"] = enforced_effort
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        _align_chat_dict_thinking(payload, thinking, enforced_effort)
+    elif isinstance(thinking, bool) and thinking and enforced_effort != "medium":
+        payload.pop("thinking", None)
+    elif isinstance(thinking, str):
+        normalized_thinking = thinking.strip().lower()
+        if normalized_thinking == "persistent" or (
+            normalized_thinking != "disabled"
+            and normalized_thinking in _ACTIVE_SCALAR_THINKING_STRINGS
+            and enforced_effort != "medium"
+        ):
+            payload.pop("thinking", None)
+        elif normalized_thinking not in _INACTIVE_SCALAR_THINKING_STRINGS and enforced_effort != "disabled":
+            payload["thinking"] = enforced_effort
+        elif normalized_thinking != "disabled" and enforced_effort == "disabled":
+            payload.pop("thinking", None)
+    if "enable_thinking" in payload:
+        if enforced_effort == "medium":
+            payload["enable_thinking"] = True
+        else:
+            payload.pop("enable_thinking", None)
+
+
 def apply_api_key_enforcement_to_chat_payload(
     payload: dict[str, JsonValue],
     api_key: ApiKeyData | None,
@@ -581,12 +797,6 @@ def apply_api_key_enforcement_to_chat_payload(
     applied to the outbound dict as well or the upstream receives the
     caller's values while accounting uses the enforced ones.
     """
-    model = payload.get("model")
-    if isinstance(model, str):
-        redirected_model = get_settings().model_redirects.get(model)
-        if redirected_model is not None:
-            payload["model"] = redirected_model
-
     if allowed_reasoning_effort is not None:
         wire_effort = resolve_wire_reasoning_effort(allowed_reasoning_effort)
         # Chat requests can express the same setting through several provider
@@ -600,59 +810,32 @@ def apply_api_key_enforcement_to_chat_payload(
         if "thinking" in payload:
             thinking = payload["thinking"]
             if isinstance(thinking, dict):
-                thinking_effort = thinking.get("effort")
-                if isinstance(thinking_effort, str) and not thinking_effort.strip():
-                    thinking = {**thinking}
-                    thinking.pop("effort")
-                    payload["thinking"] = thinking
-                if isinstance(thinking_effort, str) and thinking_effort.strip():
-                    aligned_thinking = {**thinking, "effort": wire_effort}
-                    thinking_type = aligned_thinking.get("type")
-                    if isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled":
-                        aligned_thinking.pop("type")
-                    if aligned_thinking.get("enabled") is False:
-                        aligned_thinking.pop("enabled")
-                    payload["thinking"] = aligned_thinking
-                else:
-                    thinking_type = thinking.get("type")
-                    is_inactive = thinking.get("enabled") is False or (
-                        isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled"
-                    )
-                    selects_implicit_medium = thinking.get("enabled") is True or (
-                        isinstance(thinking_type, str) and thinking_type.strip().lower() == "enabled"
-                    )
-                    if is_inactive or (selects_implicit_medium and wire_effort != "medium"):
-                        payload.pop("thinking")
+                _align_chat_dict_thinking(payload, thinking, wire_effort)
+            elif isinstance(thinking, str) and thinking.strip().lower() == "disabled":
+                # Keep an already inactive string toggle unchanged alongside another effort.
+                pass
+            elif wire_effort == "disabled":
+                # String-form ``thinking: "persistent"`` is treated as an inactive
+                # toggle by ``_normalize_thinking_alias``; materialize canonical
+                # ``reasoning_effort`` instead of emitting an inactive toggle.
+                _materialize_disabled_chat_thinking(payload)
             else:
                 payload["thinking"] = wire_effort
-        if "enable_thinking" in payload:
-            if wire_effort == "medium":
-                payload["enable_thinking"] = True
-            else:
-                payload.pop("enable_thinking", None)
-        reasoning = payload.get("reasoning")
-        if isinstance(reasoning, dict):
-            payload["reasoning"] = {**reasoning, "effort": wire_effort}
+        _align_chat_enable_thinking_and_reasoning(payload, wire_effort)
         if materialize_allowed_reasoning_effort and not any(
             key in payload
             for key in ("reasoning_effort", "reasoningEffort", "thinking", "enable_thinking", "reasoning")
         ):
             payload["reasoning_effort"] = wire_effort
+    else:
+        _normalize_persistent_chat_wire_reasoning(payload)
 
     if api_key is None:
         return
 
-    model = payload.get("model")
-    if isinstance(model, str) and api_key.enforced_model:
-        enforced_model = resolve_enforced_model(api_key.enforced_model, resolve_model_alias(model))
-        if (
-            enforced_model != resolve_model_alias(model)
-            or not parse_model_enforcement(api_key.enforced_model).redirects
-        ):
-            payload["model"] = enforced_model
-
     if api_key.enforced_reasoning_effort is not None:
         enforced_effort = resolve_wire_reasoning_effort(api_key.enforced_reasoning_effort)
+        _align_chat_enforced_aliases(payload, enforced_effort)
         payload["reasoning_effort"] = enforced_effort
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict):
@@ -727,9 +910,6 @@ def normalize_upstream_model_alias(payload: ResponsesRequest | ResponsesCompactR
 def _resolve_model_alias_parts(model: str | None) -> tuple[str, str | None, str | None, bool] | None:
     if not isinstance(model, str):
         return None
-    redirected_model = get_settings().model_redirects.get(model)
-    if redirected_model is not None:
-        return redirected_model, None, None, False
     normalized = model.strip().lower()
     if not normalized:
         return None
@@ -790,7 +970,11 @@ def normalize_unsupported_reasoning_effort(
     back to ``low`` when the registry has no metadata yet.
 
     Client-plane efforts the reference Codex client aliases before sending
-    (``ultra`` -> ``max``) are rewritten the same way here.
+    (``ultra`` -> ``max``, ``persistent`` -> ``disabled``) are rewritten the
+    same way here, including ``configuration_update`` input items whose
+    ``reasoning.effort`` is ``persistent`` (rewritten on a copied input list so
+    caller objects and stored client settings stay unchanged, while items
+    already set to ``disabled`` are preserved).
 
     Returns the effort that the unsupported-effort fallback replaced, in
     normalized (trimmed, lowercased) form, or ``None`` when nothing restorable
@@ -800,13 +984,29 @@ def normalize_unsupported_reasoning_effort(
     carry this value forward and restore it there (see
     ``restore_source_reasoning_effort``).
 
-    The ``ultra`` -> ``max`` wire alias is never reported. That aliasing mirrors
-    the reference client and is required on every upstream surface, so it must
-    survive source routing too.
+    Wire aliases (``ultra`` -> ``max``, ``persistent`` -> ``disabled``) are
+    never reported. That aliasing mirrors the reference client and is required
+    on every upstream surface, so it must survive source routing too.
 
     The reported value is the post-enforcement effort rather than the client's
     original, so restoring it cannot resurrect an effort an API key overrode.
     """
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.input)
+    if normalized_input is not None:
+        if isinstance(payload, ResponsesRequest):
+            raw_ref_is_current = payload.input is payload._codex_lb_raw_tool_output_input_ref
+            payload.input = normalized_input
+            if raw_ref_is_current:
+                payload._codex_lb_raw_tool_output_input_ref = normalized_input
+        else:
+            payload.input = normalized_input
+        logger.info(
+            "reasoning_effort_wire_aliased request_id=%s model=%s requested_effort=%s aliased_effort=%s",
+            get_request_id(),
+            payload.model,
+            "persistent",
+            "disabled",
+        )
 
     if payload.reasoning is None or payload.reasoning.effort is None:
         return None
@@ -831,9 +1031,11 @@ def normalize_unsupported_reasoning_effort(
     if normalized_effort not in _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS:
         return None
 
-    fallback = _resolve_reasoning_effort_fallback(
-        payload.model,
-        registry=registry or get_model_registry(),
+    fallback = resolve_wire_reasoning_effort(
+        _resolve_reasoning_effort_fallback(
+            payload.model,
+            registry=registry or get_model_registry(),
+        )
     )
     payload.reasoning.effort = fallback
     logger.info(

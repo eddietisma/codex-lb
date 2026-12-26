@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Collection, Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -12,6 +12,7 @@ from typing import Any, Callable, Literal, cast
 
 from anyio import to_thread
 from sqlalchemy import (
+    BigInteger,
     Integer,
     String,
     and_,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     column,
     delete,
     func,
+    literal,
     literal_column,
     or_,
     select,
@@ -30,14 +32,16 @@ from sqlalchemy import (
 )
 from sqlalchemy import cast as sqlalchemy_cast
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
+from app.core import usage as usage_core
 from app.core.config.settings import get_settings
-from app.core.usage.types import UsageAggregateRow, UsageTrendBucket
+from app.core.usage.types import UsageAggregateRow, UsageTrendBucket, UsageWindowRow
 from app.core.utils.time import utcnow
 from app.db.account_identity_lock import lock_postgresql_account_identities
-from app.db.models import Account, AdditionalUsageHistory, UsageHistory
+from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.db.session import relax_commit_durability, sqlite_writer_section
-from app.db.sqlite_utils import sqlite_db_path_from_url
+from app.db.sqlite_utils import sqlite_db_path_from_sqlalchemy_url, sqlite_engine_db_path
 from app.modules.usage.additional_quota_keys import (
     AdditionalQuotaQueryScope,
     canonicalize_additional_quota_key,
@@ -46,6 +50,12 @@ from app.modules.usage.additional_quota_keys import (
 
 _PRIMARY_WINDOW_LITERAL = literal_column("'primary'")
 NormalizedUsageWindow = Literal["primary", "secondary"]
+_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE = "(used_percent != 0.0 or reset_at is not null or window_minutes > 0)"
+_USAGE_LIMIT_UNAVAILABLE_STATUSES = (
+    AccountStatus.PAUSED,
+    AccountStatus.DEACTIVATED,
+)
+_SNAPSHOT_WINDOW_FIELDS = ("used_percent", "reset_at", "window_minutes", "recorded_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +77,31 @@ class UsageWindowWrite:
     credits_has: bool | None = None
     credits_unlimited: bool | None = None
     credits_balance: float | None = None
+    reset_at_is_absolute: bool | None = None
+    response_received_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LiveSnapshotSettlement:
+    account_id: str
+    usage_limit_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AccountUsageLimitSnapshot:
+    status: AccountStatus
+    enabled: bool
+    limit_percent: float | None
+    plan_type: str
+    primary: UsageWindowRow | None
+    secondary: UsageWindowRow | None
+    monthly: UsageWindowRow | None
+    limit_5h_percent: float | None = None
+    limit_weekly_percent: float | None = None
+
+
+def _live_snapshot_settlement(owner: Any) -> LiveSnapshotSettlement:
+    return LiveSnapshotSettlement(account_id=owner.id, usage_limit_enabled=bool(owner.usage_limit_enabled))
 
 
 class LiveSnapshotOwnerIdentityRelockError(RuntimeError):
@@ -88,6 +123,8 @@ def _account_snapshot_entries(
             output_tokens=None,
             window=window.window,
             reset_at=window.reset_at,
+            reset_at_is_absolute=window.reset_at_is_absolute,
+            response_received_at=window.response_received_at,
             window_minutes=window.window_minutes,
             credits_has=window.credits_has,
             credits_unlimited=window.credits_unlimited,
@@ -251,6 +288,7 @@ def _query_bulk_history_since_sqlite(
         where account_id in ({placeholders})
           and {window_clause}
           and recorded_at >= ?
+          and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
           {id_clause}
         order by account_id, recorded_at asc
     """
@@ -304,6 +342,7 @@ def _query_bulk_history_metadata_sqlite(
             where account_id in ({placeholders})
               and {window_clause}
               and recorded_at >= ?
+              and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
               {id_clause}
             order by id asc, account_id asc
         )
@@ -326,11 +365,23 @@ def _window_clause(window: str | None):
     return UsageHistory.window == window
 
 
+def _real_usage_measurement_clause():
+    """Exclude only the persisted no-data placeholder shape."""
+
+    return or_(
+        UsageHistory.used_percent != 0.0,
+        UsageHistory.reset_at.is_not(None),
+        UsageHistory.window_minutes > 0,
+    )
+
+
 def _sqlite_path_from_bind(bind) -> object | None:
     bind_url = getattr(bind, "url", None)
     if bind_url is not None:
-        return sqlite_db_path_from_url(str(bind_url))
-    return sqlite_db_path_from_url(get_settings().database_url)
+        # SQLAlchemy 2.1 percent-encodes the database portion when rendering the URL.
+        rendered = bind_url if isinstance(bind_url, str) else bind_url.render_as_string(hide_password=False)
+        return sqlite_db_path_from_sqlalchemy_url(rendered)
+    return sqlite_engine_db_path(get_settings().database_url)
 
 
 def _parse_sqlite_datetime(value) -> datetime:
@@ -353,6 +404,8 @@ def _usage_history_from_sqlite_row(row) -> UsageHistory:
         credits_has=bool(row[9]) if row[9] is not None else None,
         credits_unlimited=bool(row[10]) if row[10] is not None else None,
         credits_balance=float(row[11]) if row[11] is not None else None,
+        response_received_at=_parse_sqlite_datetime(row[12]) if row[12] is not None else None,
+        reset_at_is_absolute=bool(row[13]) if row[13] is not None else None,
     )
 
 
@@ -395,7 +448,7 @@ def _latest_by_account_sqlite(
     latest_sql = f"""
         select id, account_id, recorded_at, window, used_percent,
                input_tokens, output_tokens, reset_at, window_minutes,
-               credits_has, credits_unlimited, credits_balance
+               credits_has, credits_unlimited, credits_balance, response_received_at, reset_at_is_absolute
         from usage_history
         where account_id = ?
           and {window_clause}
@@ -517,6 +570,7 @@ def _bulk_history_since_capped_sqlite(
         from usage_history
         where account_id = ?
           and {window_clause}
+          and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
           and recorded_at >= ?
         order by recorded_at desc, id desc
         limit ?
@@ -529,6 +583,7 @@ def _bulk_history_since_capped_sqlite(
             from usage_history
             where account_id = ?
               and {window_clause}
+              and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
               and recorded_at >= ?
               and recorded_at < ?
             order by recorded_at desc, id desc
@@ -539,6 +594,7 @@ def _bulk_history_since_capped_sqlite(
         from usage_history
         where account_id = ?
           and {window_clause}
+          and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
           and recorded_at >= ?
     """
 
@@ -547,6 +603,7 @@ def _bulk_history_since_capped_sqlite(
         from usage_history
         where account_id = ?
           and {window_clause}
+          and {_REAL_USAGE_MEASUREMENT_SQLITE_CLAUSE}
           and recorded_at >= ?
         order by recorded_at asc, id asc
     """
@@ -692,6 +749,16 @@ class UsageRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def latest_account_snapshot(self, account_id: str) -> list[UsageHistory]:
+        windows = (UsageHistory.window.in_(("primary", "secondary", "monthly"))) | UsageHistory.window.is_(None)
+        newest = select(func.max(UsageHistory.recorded_at)).where(UsageHistory.account_id == account_id, windows)
+        rows = await self._session.scalars(
+            select(UsageHistory).where(
+                UsageHistory.account_id == account_id, windows, UsageHistory.recorded_at == newest.scalar_subquery()
+            )
+        )
+        return list(rows)
+
     async def latest_entry_for_account(
         self,
         account_id: str,
@@ -707,6 +774,70 @@ class UsageRepository:
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def account_usage_limit_snapshot(self, account_id: str) -> AccountUsageLimitSnapshot | None:
+        """Read one account's usage-limit policy and standard windows atomically."""
+
+        stmt = (
+            select(
+                Account.status,
+                Account.usage_limit_enabled,
+                Account.usage_limit_percent,
+                Account.usage_limit_5h_percent,
+                Account.usage_limit_weekly_percent,
+                Account.plan_type,
+            )
+            .select_from(Account)
+            .where(Account.id == account_id, Account.delete_requested_at.is_(None))
+        )
+        for window in ("primary", "secondary", "monthly"):
+            history = aliased(UsageHistory, name=f"usage_limit_{window}")
+            latest_id = (
+                select(UsageHistory.id)
+                .where(
+                    UsageHistory.account_id == Account.id,
+                    _window_clause(window),
+                    Account.status.notin_(_USAGE_LIMIT_UNAVAILABLE_STATUSES),
+                )
+                .order_by(UsageHistory.recorded_at.desc(), UsageHistory.id.desc())
+                .limit(1)
+                .correlate(Account)
+                .scalar_subquery()
+            )
+            stmt = stmt.outerjoin(history, history.id == latest_id).add_columns(
+                *(getattr(history, field).label(f"{window}_{field}") for field in _SNAPSHOT_WINDOW_FIELDS)
+            )
+        row = (await self._session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        values = row._mapping
+
+        def projected(window: str) -> UsageWindowRow | None:
+            if values[f"{window}_used_percent"] is None:
+                return None
+            window_row = UsageWindowRow(
+                account_id=account_id,
+                used_percent=values[f"{window}_used_percent"],
+                reset_at=values[f"{window}_reset_at"],
+                window_minutes=values[f"{window}_window_minutes"],
+                recorded_at=values[f"{window}_recorded_at"],
+            )
+            # Same projection as usage_history_to_window_row(): a placeholder is not 0% used.
+            if usage_core.is_no_data_placeholder(window_row):
+                return replace(window_row, used_percent=None)
+            return window_row
+
+        return AccountUsageLimitSnapshot(
+            status=row.status,
+            enabled=bool(row.usage_limit_enabled),
+            limit_percent=row.usage_limit_percent,
+            limit_5h_percent=row.usage_limit_5h_percent,
+            limit_weekly_percent=row.usage_limit_weekly_percent,
+            plan_type=row.plan_type,
+            primary=projected("primary"),
+            secondary=projected("secondary"),
+            monthly=projected("monthly"),
+        )
 
     async def add_entry(
         self,
@@ -771,7 +902,7 @@ class UsageRepository:
         self,
         account_id: str | None,
         chatgpt_account_id: str | None,
-    ) -> str | None:
+    ) -> LiveSnapshotSettlement | None:
         locked_identities = (chatgpt_account_id,)
         fallback_identity = chatgpt_account_id
         relocked = False
@@ -787,7 +918,9 @@ class UsageRepository:
                 # deleted the local row but not committed yet.
                 observed = (
                     await self._session.execute(
-                        select(Account.id, Account.chatgpt_account_id).where(Account.id == account_id)
+                        select(Account.id, Account.chatgpt_account_id, Account.usage_limit_enabled).where(
+                            Account.id == account_id
+                        )
                     )
                 ).one_or_none()
                 if observed is not None:
@@ -797,7 +930,7 @@ class UsageRepository:
                     else:
                         locked = (
                             await self._session.execute(
-                                select(Account.id, Account.chatgpt_account_id)
+                                select(Account.id, Account.chatgpt_account_id, Account.usage_limit_enabled)
                                 .where(Account.id == account_id)
                                 .with_for_update(key_share=True)
                             )
@@ -806,7 +939,7 @@ class UsageRepository:
                             if locked.chatgpt_account_id and locked.chatgpt_account_id not in locked_identity_values:
                                 identity_to_relock = locked.chatgpt_account_id
                             else:
-                                return locked.id
+                                return _live_snapshot_settlement(locked)
 
             if identity_to_relock is not None:
                 if relocked:
@@ -824,13 +957,13 @@ class UsageRepository:
 
             if fallback_identity:
                 upstream_stmt = (
-                    select(Account.id)
+                    select(Account.id, Account.usage_limit_enabled)
                     .where(Account.chatgpt_account_id == fallback_identity)
                     .with_for_update(key_share=True)
                 )
-                matches = list((await self._session.execute(upstream_stmt)).scalars().all())
+                matches = (await self._session.execute(upstream_stmt)).all()
                 if len(matches) == 1:
-                    return matches[0]
+                    return _live_snapshot_settlement(matches[0])
             return None
 
     async def settle_live_account_snapshot(
@@ -839,8 +972,11 @@ class UsageRepository:
         account_id: str | None,
         chatgpt_account_id: str | None,
         windows: Collection[UsageWindowWrite],
-        should_skip: Callable[[str], bool],
-    ) -> str | None:
+        should_skip: Callable[[str, bool], bool] | None = None,
+        coalesce_since: Callable[[str], datetime | None] | None = None,
+        exact_coalesce_since: Callable[[str, bool], datetime | None] | None = None,
+        recorded_at: datetime | None = None,
+    ) -> LiveSnapshotSettlement | None:
         """Resolve a live snapshot owner and atomically persist its windows."""
         if not windows:
             return None
@@ -855,34 +991,61 @@ class UsageRepository:
                     # waits until the snapshot commit, so the chosen FK owner
                     # cannot disappear between SELECT and INSERT.
                     await self._session.execute(text("BEGIN IMMEDIATE"))
-                    resolved_account_id = None
+                    settlement = None
                     if account_id is not None:
-                        resolved_account_id = await self._session.scalar(
-                            select(Account.id).where(Account.id == account_id)
-                        )
-                    if resolved_account_id is None and chatgpt_account_id:
-                        matches = list(
-                            (
-                                await self._session.execute(
-                                    select(Account.id).where(Account.chatgpt_account_id == chatgpt_account_id)
+                        resolved = (
+                            await self._session.execute(
+                                select(Account.id, Account.usage_limit_enabled).where(Account.id == account_id)
+                            )
+                        ).one_or_none()
+                        if resolved is not None:
+                            settlement = _live_snapshot_settlement(resolved)
+                    if settlement is None and chatgpt_account_id:
+                        matches = (
+                            await self._session.execute(
+                                select(Account.id, Account.usage_limit_enabled).where(
+                                    Account.chatgpt_account_id == chatgpt_account_id
                                 )
                             )
-                            .scalars()
-                            .all()
-                        )
+                        ).all()
                         if len(matches) == 1:
-                            resolved_account_id = matches[0]
+                            settlement = _live_snapshot_settlement(matches[0])
                 else:
-                    resolved_account_id = await self._resolve_postgresql_live_snapshot_owner(
+                    settlement = await self._resolve_postgresql_live_snapshot_owner(
                         account_id,
                         chatgpt_account_id,
                     )
 
-                if resolved_account_id is None or should_skip(resolved_account_id):
+                if settlement is None or (
+                    should_skip is not None and should_skip(settlement.account_id, settlement.usage_limit_enabled)
+                ):
                     await self._session.rollback()
                     return None
 
-                entries = _account_snapshot_entries(resolved_account_id, windows)
+                previous_at = (
+                    exact_coalesce_since(settlement.account_id, settlement.usage_limit_enabled)
+                    if exact_coalesce_since is not None
+                    else (coalesce_since(settlement.account_id) if coalesce_since is not None else None)
+                )
+                # An older poll can still be in flight; preserve the newer exhaustion in history.
+                newer_exhaustion = (
+                    previous_at is not None
+                    and recorded_at is not None
+                    and recorded_at > previous_at
+                    and any(window.used_percent >= 100 for window in windows)
+                )
+                if previous_at is not None and not newer_exhaustion:
+                    # A poll or another live writer can supersede the cached fingerprint.
+                    newer = await self._session.scalar(
+                        select(UsageHistory.id)
+                        .where(UsageHistory.account_id == settlement.account_id, UsageHistory.recorded_at > previous_at)
+                        .limit(1)
+                    )
+                    if newer is None:
+                        await self._session.rollback()
+                        return None
+
+                entries = _account_snapshot_entries(settlement.account_id, windows, recorded_at=recorded_at)
                 # Telemetry write: this transaction only locks the owner and
                 # appends usage-history rows, so it may skip synchronous WAL
                 # flush just like add_account_snapshot().
@@ -892,14 +1055,17 @@ class UsageRepository:
         except BaseException:
             await self._session.rollback()
             raise
-        return resolved_account_id
+        return settlement
 
     async def aggregate_since(
         self,
         since: datetime,
         window: str | None = None,
     ) -> list[UsageAggregateRow]:
-        conditions = [UsageHistory.recorded_at >= since]
+        conditions = [
+            UsageHistory.recorded_at >= since,
+            _real_usage_measurement_clause(),
+        ]
         if window:
             conditions.append(_window_clause(window))
         stmt = (
@@ -955,6 +1121,8 @@ class UsageRepository:
             )
             .where(
                 tuple_(UsageHistory.account_id, _normalized_window_expr()).in_(account_window_pairs),
+                # Filter before lag(): an unavailable sample is not a reset to zero.
+                _real_usage_measurement_clause(),
                 UsageHistory.recorded_at >= since,
                 UsageHistory.recorded_at <= until,
             )
@@ -1035,17 +1203,76 @@ class UsageRepository:
         result = await self._session.execute(stmt)
         return {entry.account_id: entry for entry in result.scalars().all()}
 
+    async def reset_transition_candidates(
+        self, latest: UsageHistory, *, tolerance_seconds: int, minimum_reset_jump_seconds: int
+    ) -> list[tuple[UsageHistory, UsageHistory]]:
+        """Read possible consecutive reset pairs through the supplied snapshot."""
+        reset_at = latest.reset_at
+        if reset_at is None:
+            return []
+        scope = (UsageHistory.account_id == latest.account_id, _window_clause(latest.window))
+        reset_range = (reset_at - tolerance_seconds, reset_at + tolerance_seconds)
+        row_order = (UsageHistory.recorded_at, UsageHistory.id)
+        snapshot_end = tuple_(*row_order) <= tuple_(literal(latest.recorded_at), literal(latest.id))
+        first_observation = (
+            select(UsageHistory.recorded_at.label("recorded_at"))
+            .where(*scope, snapshot_end, UsageHistory.reset_at.between(*reset_range))
+            .order_by(*row_order)
+            .limit(1)
+            .cte("first_reset_observation")
+        )
+        since = select(first_observation.c.recorded_at).scalar_subquery()
+        predecessor_time = (
+            select(UsageHistory.recorded_at)
+            .where(*scope, UsageHistory.recorded_at < since)
+            .order_by(UsageHistory.recorded_at.desc(), UsageHistory.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        # Keep every sample in the interval while forming adjacent pairs. The
+        # predecessor timestamp may tie, so include its peers in ID order.
+        ordered = (
+            select(
+                UsageHistory.id,
+                UsageHistory.recorded_at,
+                UsageHistory.reset_at,
+                func.lag(UsageHistory.id).over(order_by=row_order).label("before_id"),
+                func.lag(UsageHistory.reset_at).over(order_by=row_order).label("before_reset_at"),
+            )
+            .where(*scope, snapshot_end, UsageHistory.recorded_at >= func.coalesce(predecessor_time, since))
+            .subquery()
+        )
+        before = aliased(UsageHistory)
+        after = aliased(UsageHistory)
+        stmt = (
+            select(before, after)
+            .select_from(ordered)
+            .join(before, before.id == ordered.c.before_id)
+            .join(after, after.id == ordered.c.id)
+            .where(
+                ordered.c.recorded_at >= since,
+                ordered.c.reset_at.between(*reset_range),
+                sqlalchemy_cast(ordered.c.reset_at, BigInteger) - ordered.c.before_reset_at
+                >= minimum_reset_jump_seconds,
+            )
+            .order_by(ordered.c.recorded_at.desc(), ordered.c.id.desc())
+        )
+        result = await self._session.execute(stmt)
+        return [(left, right) for left, right in result]
+
     async def history_since(
         self,
         account_id: str,
         window: str,
         since: datetime,
     ) -> list[UsageHistory]:
+        """Measured history for analytics; current-state reads retain unknowns."""
         stmt = (
             select(UsageHistory)
             .where(
                 UsageHistory.account_id == account_id,
                 _window_clause(window),
+                _real_usage_measurement_clause(),
                 UsageHistory.recorded_at >= since,
             )
             .order_by(UsageHistory.recorded_at.asc(), UsageHistory.id.asc())
@@ -1154,6 +1381,7 @@ class UsageRepository:
             .where(
                 recency_clause,
                 _window_clause(window),
+                _real_usage_measurement_clause(),
             )
             .order_by(UsageHistory.account_id, UsageHistory.recorded_at.asc(), UsageHistory.id.asc())
         )
@@ -1248,6 +1476,7 @@ class UsageRepository:
                     else ()
                 ),
                 _window_clause(window),
+                _real_usage_measurement_clause(),
             )
             .order_by(UsageHistory.recorded_at.desc(), UsageHistory.id.desc())
             .limit(per_account_row_cap)
@@ -1260,6 +1489,7 @@ class UsageRepository:
                     UsageHistory.account_id == account_cutoffs.c.account_id,
                     UsageHistory.recorded_at >= account_cutoffs.c.uncapped_floor,
                     _window_clause(window),
+                    _real_usage_measurement_clause(),
                 )
                 .correlate(account_cutoffs)
             )
@@ -1302,7 +1532,10 @@ class UsageRepository:
             bucket_expr = sqlalchemy_cast(epoch_col / bucket_seconds, Integer) * bucket_seconds
         bucket_col = bucket_expr.label("bucket_epoch")
 
-        conditions: list = [UsageHistory.recorded_at >= since]
+        conditions: list = [
+            UsageHistory.recorded_at >= since,
+            _real_usage_measurement_clause(),
+        ]
         if window:
             conditions.append(_window_clause(window))
         if account_id:

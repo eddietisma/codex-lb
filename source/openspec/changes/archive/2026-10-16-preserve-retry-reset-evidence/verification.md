@@ -39,7 +39,3 @@ Windows timeout and full-repository typing limitations are recorded for hosted
 CI review. No claim is made that automatic reviewer migration, transient
 hard-owner backoff, or every production owner-unavailable failure is fixed.
 The production container has not been modified or used to run regression tests.
-
-## Local adoption verification, 2026-10-24
-
-The preceding sections preserve upstream PR #2626's evidence. The local checkout reproduced all four HTTP route regressions before the fix: the account retained a 30-second cooldown at 2000000030 instead of the upstream deadline 2000432000. With the fix, those cases and 24 focused WebSocket retry, ownership, malformed metadata and deferred-health tests passed, plus the keyed HTTP bridge settlement regression. Scoped Ruff and Ty passed and strict validation passed all 68 local canonical specifications. The file-pinned test's added upstream reset fixture was placed in its intended function after adapting the patch to this checkout's shifted test layout. No live provider or deployment check is claimed.

@@ -28,7 +28,7 @@ from app.core.upstream_proxy import (
     UpstreamProxyRouteError,
 )
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME, SSE_KEEPALIVE_FRAME
-from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind
+from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind, UsageHistory
 from app.db.session import SessionLocal
 from app.dependencies import ProxyContext, get_proxy_service_for_app
 from app.modules.accounts.repository import AccountsRepository
@@ -855,6 +855,28 @@ async def test_codex_alpha_search_preserves_normalized_control_error_contract(as
             "type": "rate_limit_error",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_codex_realtime_body_read_failure_returns_unavailable(async_client, monkeypatch):
+    auth_headers, _ = await _create_realtime_api_key(async_client, "realtime-body-read")
+    read_body = Request.body
+
+    async def fail_realtime_body(request: Request) -> bytes:
+        if request.url.path == "/backend-api/codex/realtime/calls":
+            raise OSError("request body unavailable")
+        return await read_body(request)
+
+    monkeypatch.setattr(Request, "body", fail_realtime_body)
+    response = await async_client.post(
+        "/backend-api/codex/realtime/calls",
+        headers={"content-type": "application/sdp", **auth_headers},
+        content=b"v=offer",
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "realtime_call_unavailable"
+    assert "request body unavailable" not in response.text
 
 
 @pytest.mark.asyncio
@@ -2486,6 +2508,45 @@ async def test_codex_agent_identity_jwks_routes_forward_upstream(async_client, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "pro"])
+async def test_weekly_first_routes_with_plan_aware_primary_capacity(async_client, monkeypatch, plan):
+    account_id = await _import_account(async_client, "acc_weekly", "weekly@example.com")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None
+        account.plan_type = plan
+        session.add_all(
+            [
+                UsageHistory(account_id=account_id, window="primary", window_minutes=300, used_percent=100),
+                UsageHistory(account_id=account_id, window="secondary", window_minutes=10080, used_percent=20),
+            ]
+        )
+        await session.commit()
+
+    settings = await async_client.put("/api/settings", json={"routingStrategy": "weekly_first"})
+    assert settings.status_code == 200
+    dispatched = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatched.append(account_id)
+        yield _sse_event({"type": "response.completed", "response": {"id": "resp_weekly", "status": "completed"}})
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    )
+    if plan == "free":
+        assert response.status_code == 200
+        assert _extract_first_event(response.text.splitlines())["type"] == "response.completed"
+        assert dispatched == ["acc_weekly"]
+    else:
+        failure = _extract_first_event(response.text.splitlines())
+        assert failure["type"] == "response.failed"
+        assert failure["response"]["error"]["code"] == "no_accounts"
+        assert dispatched == []
+
+
+@pytest.mark.asyncio
 async def test_proxy_stream_records_cached_and_reasoning_tokens(async_client, monkeypatch):
     expected_account_id = await _import_account(async_client, "acc_usage", "usage@example.com")
 
@@ -3903,9 +3964,12 @@ async def test_codex_route_stream_responses_keeps_client_alive_while_bridge_cool
 async def test_proxy_stream_retries_rate_limit_then_success(async_client, monkeypatch):
     expected_account_id_1 = await _import_account(async_client, "acc_1", "one@example.com")
     expected_account_id_2 = await _import_account(async_client, "acc_2", "two@example.com")
+    stored_ids = {"acc_1": expected_account_id_1, "acc_2": expected_account_id_2}
+    attempted_accounts: list[str] = []
 
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
-        if account_id == "acc_1":
+        attempted_accounts.append(account_id)
+        if len(attempted_accounts) == 1:
             event = {
                 "type": "response.failed",
                 "response": {"error": {"code": "rate_limit_exceeded", "message": "slow down"}},
@@ -3931,24 +3995,28 @@ async def test_proxy_stream_retries_rate_limit_then_success(async_client, monkey
 
     event = _extract_first_event(lines)
     assert event["type"] == "response.completed"
+    assert event["response"]["id"] == "resp_2"
+    assert len(attempted_accounts) == 2
+    assert set(attempted_accounts) == set(stored_ids)
+    limited_account_id, successful_account_id = (stored_ids[account_id] for account_id in attempted_accounts)
 
     async with SessionLocal() as session:
         result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
         logs = list(result.scalars().all())
         assert len(logs) == 2
         by_account = {log.account_id: log for log in logs}
-        assert by_account[expected_account_id_1].status == "error"
-        assert by_account[expected_account_id_1].error_code == "rate_limit_exceeded"
-        assert by_account[expected_account_id_1].error_message == "slow down"
-        assert by_account[expected_account_id_2].status == "success"
+        assert by_account[limited_account_id].status == "error"
+        assert by_account[limited_account_id].error_code == "rate_limit_exceeded"
+        assert by_account[limited_account_id].error_message == "slow down"
+        assert by_account[successful_account_id].status == "success"
 
     async with SessionLocal() as session:
-        acc1 = await session.get(Account, expected_account_id_1)
-        acc2 = await session.get(Account, expected_account_id_2)
-        assert acc1 is not None
-        assert acc2 is not None
-        assert acc1.status == AccountStatus.RATE_LIMITED
-        assert acc2.status == AccountStatus.ACTIVE
+        limited_account = await session.get(Account, limited_account_id)
+        successful_account = await session.get(Account, successful_account_id)
+        assert limited_account is not None
+        assert successful_account is not None
+        assert limited_account.status == AccountStatus.RATE_LIMITED
+        assert successful_account.status == AccountStatus.ACTIVE
 
 
 @pytest.mark.asyncio

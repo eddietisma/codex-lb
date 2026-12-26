@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 from app.core.clients.proxy import (
     _AGENT_CONTROL_OUTPUT_ITEM_TYPES,
+    _RESPONSE_CREATE_PASS2_PRESERVE_TAIL,
     _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE,
     CODEX_INSTALLATION_ID_HEADER,
     UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
@@ -23,10 +25,15 @@ from app.core.clients.proxy import (
     _finalize_responses_lite_reasoning_context,
     _historical_agent_control_output_occurrences,
     _inline_content_images,
+    _is_inline_audio_reference,
+    _is_inline_file_reference,
     _is_inline_image_reference,
     _normalize_responses_lite_websocket_client_metadata,
     _payload_has_responses_lite_websocket_marker,
     _payload_uses_responses_lite,
+    _response_create_allows_pass2_slimming,
+    _response_create_inline_audio_notice_item,
+    _response_create_inline_file_notice_item,
     _response_create_inline_image_notice_item,
     _response_create_recent_suffix_start,
     _response_create_too_large_error_envelope,
@@ -36,7 +43,7 @@ from app.core.clients.proxy import (
     apply_codex_installation_metadata,
 )
 from app.core.config.settings import DEFAULT_HOME_DIR, get_settings
-from app.core.openai.requests import ResponsesRequest
+from app.core.openai.requests import ResponsesRequest, hosted_computer_screenshot_count
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.modules.proxy._service.support import (
@@ -180,6 +187,39 @@ def _responses_request_contains_input_image(payload: ResponsesRequest) -> bool:
     return any(_json_value_contains_input_image_part(item) for item in input_value)
 
 
+def _responses_request_requires_image_bridge_bypass(payload: ResponsesRequest) -> bool:
+    """Keep new images and surviving external URLs off bridge pending slots."""
+    input_value = payload.input
+    if not isinstance(input_value, list):
+        return False
+    current_turn_has_image = False
+    for item in input_value:
+        if is_json_mapping(item) and (
+            item.get("role") == "assistant"
+            or item.get("type")
+            in (
+                "reasoning",
+                "function_call",
+                "file_search_call",
+                "custom_tool_call",
+                "apply_patch_call",
+                "tool_search_call",
+                "web_search_call",
+                "mcp_call",
+                "local_shell_call",
+                "image_generation_call",
+                "computer_call",
+                "code_interpreter_call",
+            )
+        ):
+            current_turn_has_image = False
+        elif not current_turn_has_image:
+            current_turn_has_image = _json_value_contains_input_image_part(item)
+        if _json_value_contains_external_input_image(item):
+            return True
+    return current_turn_has_image
+
+
 def _json_value_contains_external_input_image(value: JsonValue) -> bool:
     """Whether ``value`` holds an ``input_image`` part that still names an external URL.
 
@@ -276,7 +316,6 @@ def _response_create_text_with_size_guard(
     client_metadata: Mapping[str, JsonValue] | None,
     request_state: _WebSocketRequestState,
     transport: str,
-    preserve_inline_images: bool = False,
 ) -> str | None:
     protected_agent_control_output_occurrences = (
         _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
@@ -301,11 +340,6 @@ def _response_create_text_with_size_guard(
     payload_size = len(text_data.encode("utf-8"))
     max_bytes = _upstream_response_create_max_bytes()
     if payload_size > max_bytes:
-        if preserve_inline_images and "data:image/" in text_data:
-            request_state.fresh_upstream_request_size_error = _response_create_too_large_error_envelope(
-                payload_size, max_bytes
-            )
-            return None
         original_payload_size = payload_size
         slim_payload_for_upstream = _service_global_or(
             "_slim_response_create_payload_for_upstream",
@@ -385,7 +419,7 @@ def _slim_response_create_payload_for_upstream(
     if not isinstance(input_value, list) or not input_value:
         return payload, None
 
-    input_items = cast(list[JsonValue], input_value)
+    input_items = cast(list[JsonValue], deepcopy(input_value))
     preserve_from = _response_create_recent_suffix_start(input_items)
     historical = input_items[:preserve_from]
     recent = input_items[preserve_from:]
@@ -393,7 +427,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -411,11 +445,36 @@ def _slim_response_create_payload_for_upstream(
         images_slimmed += item_images_slimmed
         slimmed_historical.append(slimmed_item)
 
+    candidate_payload = dict(payload)
+    candidate_payload["input"] = slimmed_historical + recent
+
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL and _response_create_allows_pass2_slimming(
+        payload, input_items
+    ):
+        candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        if candidate_bytes > max_bytes:
+            older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]
+            tail_recent = recent[-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL:]
+            slimmed_older_recent: list[JsonValue] = []
+            for item in older_recent:
+                (
+                    slimmed_item,
+                    item_tool_outputs_slimmed,
+                    item_images_slimmed,
+                ) = _slim_historical_response_input_item(
+                    item,
+                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                    agent_control_output_counts=agent_control_output_counts,
+                    slim_media=False,
+                )
+                tool_outputs_slimmed += item_tool_outputs_slimmed
+                images_slimmed += item_images_slimmed
+                slimmed_older_recent.append(slimmed_item)
+            candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
+
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
 
-    candidate_payload = dict(payload)
-    candidate_payload["input"] = slimmed_historical + recent
     return candidate_payload, {
         "historical_tool_outputs_slimmed": tool_outputs_slimmed,
         "historical_images_slimmed": images_slimmed,
@@ -509,12 +568,12 @@ def _slim_historical_response_input_item(
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]],
     agent_control_output_counts: dict[tuple[str, str], int],
+    slim_media: bool = True,
 ) -> tuple[JsonValue, int, int]:
     if not is_json_mapping(item):
         return item, 0, 0
 
-    # Unchanged nested values are borrowed; copy the item before replacing a field.
-    item_mapping = cast(dict[str, JsonValue], item)
+    item_mapping = dict(cast(dict[str, JsonValue], deepcopy(item)))
     tool_outputs_slimmed = 0
     images_slimmed = 0
 
@@ -532,7 +591,6 @@ def _slim_historical_response_input_item(
         output = item_mapping.get("output")
         if isinstance(output, str):
             if _should_slim_historical_tool_output(output):
-                item_mapping = dict(item_mapping)
                 item_mapping["output"] = _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE.format(
                     bytes=len(output.encode("utf-8"))
                 )
@@ -540,20 +598,26 @@ def _slim_historical_response_input_item(
         else:
             slimmed_output, output_images_slimmed = _slim_historical_response_content(output)
             if output_images_slimmed > 0:
-                item_mapping = dict(item_mapping)
                 item_mapping["output"] = slimmed_output
                 images_slimmed += output_images_slimmed
 
-    content = item_mapping.get("content")
-    slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
-    if content_images_slimmed > 0:
-        if item_mapping is item:
-            item_mapping = dict(item_mapping)
-        item_mapping["content"] = slimmed_content
-        images_slimmed += content_images_slimmed
+    if slim_media:
+        content = item_mapping.get("content")
+        slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
+        if content_images_slimmed > 0:
+            item_mapping["content"] = slimmed_content
+            images_slimmed += content_images_slimmed
 
-    if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
-        return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
+            return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_audio" and _is_inline_audio_reference(
+            item_mapping.get("audio_url"),
+            item_mapping.get("input_audio"),
+            item_mapping.get("data"),
+        ):
+            return _response_create_inline_audio_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_file" and _is_inline_file_reference(item_mapping.get("file_data")):
+            return _response_create_inline_file_notice_item(), tool_outputs_slimmed, images_slimmed + 1
 
     return item_mapping, tool_outputs_slimmed, images_slimmed
 
@@ -628,8 +692,18 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
 
     payload_bytes = request_text.encode("utf-8")
     payload_size = len(payload_bytes)
-    warn_bytes = _upstream_response_create_warn_bytes()
-    max_bytes = _upstream_response_create_max_bytes()
+    # Inline-image bridge requests carry their whole-frame budget on the
+    # request state (the 64 MiB complete-frame cap of
+    # allow-bounded-inline-images-on-bridge): the exact frame measured here —
+    # already carrying the envelope and any
+    # operation/cache-identity/installation metadata — is the authoritative
+    # bound, with no derived admission headroom below it.
+    if request_state.response_create_max_bytes_override is not None:
+        max_bytes = int(request_state.response_create_max_bytes_override)
+        warn_bytes = int(max_bytes * 0.8)
+    else:
+        warn_bytes = _upstream_response_create_warn_bytes()
+        max_bytes = _upstream_response_create_max_bytes()
     if payload_size > warn_bytes:
         logger.warning(
             (
@@ -645,7 +719,11 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
     if payload_size <= max_bytes:
         return
 
-    payload = _response_create_too_large_error_envelope(payload_size, max_bytes)
+    payload = _response_create_too_large_error_envelope(
+        payload_size,
+        max_bytes,
+        hosted_screenshots=_request_text_hosted_screenshot_count(request_text),
+    )
     error = payload["error"]
     write_response_create_dump = _service_global_or("_write_response_create_dump", _write_response_create_dump)
     write_response_create_dump(
@@ -664,6 +742,22 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
+
+
+def _request_text_hosted_screenshot_count(request_text: str) -> int:
+    """Count the hosted screenshots in a rejected request, which slimming cannot replace (#1950).
+
+    Runs only on the rejection path, and parses only a request that names a hosted screenshot.
+    """
+
+    if '"computer_screenshot"' not in request_text:
+        return 0
+    try:
+        parsed = json.loads(request_text)
+    except ValueError:
+        return 0
+    input_value = parsed.get("input") if isinstance(parsed, dict) else None
+    return hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0
 
 
 def _maybe_dump_oversized_response_create_request(

@@ -9,7 +9,7 @@ separate processes, because separate processes never share that lock.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
@@ -20,7 +20,7 @@ from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
-from app.core.utils.time import utcnow
+from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import (
     Account,
     AccountLimitWarmup,
@@ -31,9 +31,11 @@ from app.db.models import (
     UsageHistory,
 )
 from app.db.session import SessionLocal
+from app.modules.accounts.repository import AccountsRepository
 from app.modules.limit_warmup import repository as limit_warmup_repository_module
+from app.modules.limit_warmup import service as limit_warmup_service_module
 from app.modules.limit_warmup.repository import LimitWarmupRepository
-from app.modules.limit_warmup.service import LimitWarmupService
+from app.modules.limit_warmup.service import LimitWarmupService, StreamingLimitWarmupSender
 from app.modules.quota_planner import repository as quota_planner_repository_module
 from app.modules.quota_planner.logic import PlannerSettings
 from app.modules.quota_planner.repository import QuotaPlannerRepository
@@ -41,12 +43,13 @@ from app.modules.quota_planner.scheduler import QuotaPlannerScheduler
 from app.modules.quota_planner.warmup import QuotaWarmupService, WarmupUsage, _warmup_request_id
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.settings.repository import SettingsRepository
+from app.modules.usage.repository import UsageRepository
 
 pytestmark = pytest.mark.integration
 
 
 @asynccontextmanager
-async def _noop_writer_section() -> AsyncIterator[None]:
+async def _noop_writer_section() -> AsyncGenerator[None]:
     yield
 
 
@@ -78,6 +81,87 @@ def _midnight():
     return utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+@pytest.mark.asyncio
+async def test_reset_warmup_settlement_preserves_newer_operator_policy(async_client, monkeypatch, db_setup):
+    del db_setup
+    account_id = "reset-warmup-observational-authorization"
+    now = utcnow()
+    reset_at = naive_utc_to_epoch(now) + 18_000
+    async with SessionLocal() as session:
+        account = _account(account_id)
+        account.limit_warmup_enabled = True
+        account.usage_limit_enabled = True
+        account.usage_limit_percent = 10
+        after = UsageHistory(
+            account_id=account_id,
+            used_percent=0,
+            reset_at=reset_at,
+            window="primary",
+            window_minutes=300,
+            recorded_at=now,
+        )
+        session.add_all([account, after])
+        dashboard_settings = await SettingsRepository(session).get_or_create()
+        dashboard_settings.limit_warmup_enabled = True
+        dashboard_settings.limit_warmup_windows = "primary"
+        dashboard_settings.limit_warmup_model = "gpt-5.1-codex-mini"
+        await session.commit()
+
+    async def save_policy(percent: float) -> None:
+        response = await async_client.put(
+            f"/api/accounts/{account_id}/usage-limit", json={"enabled": True, "percent": percent}
+        )
+        assert response.status_code == 200
+
+    original_snapshot = UsageRepository.account_usage_limit_snapshot
+
+    async def authorize_after_edit(self, owner_id: str):
+        # The sender's session still owns the account loaded at 10%.
+        await save_policy(20)
+        return await original_snapshot(self, owner_id)
+
+    async def ensure_fresh(target: Account) -> Account:
+        return target
+
+    async def send_probe(*args, **kwargs):
+        await save_policy(30)
+        yield 'data: {"type":"response.completed","response":{"id":"reset-warmup-completed"}}\n\n'
+
+    monkeypatch.setattr(UsageRepository, "account_usage_limit_snapshot", authorize_after_edit)
+    monkeypatch.setattr(limit_warmup_service_module, "stream_responses", send_probe)
+    async with SessionLocal() as session:
+        saved = await session.get(Account, account_id)
+        assert saved is not None
+        sender = StreamingLimitWarmupSender(AccountsRepository(session))
+        monkeypatch.setattr(sender._auth_manager, "ensure_fresh", ensure_fresh)
+        service = LimitWarmupService(LimitWarmupRepository(session), RequestLogsRepository(session), sender=sender)
+        await service.run_after_usage_refresh(
+            accounts=[saved],
+            settings=dashboard_settings,
+            before_primary={
+                account_id: UsageHistory(
+                    account_id=account_id,
+                    used_percent=100,
+                    reset_at=reset_at - 18_000,
+                    window="primary",
+                    window_minutes=300,
+                    recorded_at=now - timedelta(minutes=1),
+                )
+            },
+            before_secondary={},
+            after_primary={account_id: after},
+            after_secondary={},
+            usage_limit_secondary={},
+            usage_limit_monthly={},
+        )
+
+    async with SessionLocal() as session:
+        saved = await session.get(Account, account_id)
+        attempt = await session.scalar(select(AccountLimitWarmup).where(AccountLimitWarmup.account_id == account_id))
+        assert attempt is not None and attempt.status == "succeeded"
+        assert saved is not None and saved.usage_limit_percent == 30
+
+
 async def _seed_planner(*accounts: Account, max_warmups_per_day: int = 1) -> None:
     async with SessionLocal() as session:
         for account in accounts:
@@ -107,7 +191,7 @@ async def test_concurrent_warm_now_sends_at_most_one_probe_within_count_budget(m
 
     probes: list[str] = []
 
-    async def fake_send(self, *, account, model, request_id):
+    async def fake_send(self, *, account, model, request_id, route_trace=None):
         del self, model, request_id
         probes.append(account.id)
         return WarmupUsage(input_tokens=3, output_tokens=1, cached_input_tokens=0, reasoning_tokens=None)
@@ -290,7 +374,7 @@ async def test_claim_refuses_spent_credit_budget_after_stale_gate_read(monkeypat
         del self, settings, account, model, force_probe
         return True, "ready"
 
-    async def fail_send(self, *, account, model, request_id):
+    async def fail_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         raise AssertionError("claim must refuse the spent credit budget before any probe is sent")
 
@@ -320,7 +404,7 @@ async def test_warm_now_claim_ttl_covers_stream_budget(monkeypatch, db_setup):
     settings.http_responses_stream_request_budget_seconds = 1234.0
     decision_id: str | None = None
 
-    async def fake_send(self, *, account, model, request_id):
+    async def fake_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         assert decision_id is not None
         async with SessionLocal() as verification_session:
@@ -384,7 +468,7 @@ async def test_warm_now_claim_ttl_honours_dashboard_stream_budget_over_environme
     await get_settings_cache().invalidate(propagate=False)
     decision_id: str | None = None
 
-    async def fake_send(self, *, account, model, request_id):
+    async def fake_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         assert decision_id is not None
         async with SessionLocal() as verification_session:
@@ -470,7 +554,7 @@ async def test_scheduler_reconciles_expired_warmup_claim_without_current_action(
     simulation = type("Simulation", (), {"loss": 0.0, "unmet_demand": 0.0})()
     calls: list[str] = []
 
-    async def fake_send(self, *, account, model, request_id):
+    async def fake_send(self, *, account, model, request_id, route_trace=None):
         del self, model, request_id
         calls.append(account.id)
         return WarmupUsage(input_tokens=2, output_tokens=1, cached_input_tokens=0, reasoning_tokens=None)
@@ -539,7 +623,7 @@ async def test_scheduler_reconciles_existing_success_log_without_resending_probe
     forecast = type("Forecast", (), {"peak_slot_start": None, "peak_demand_units": 0.0})()
     simulation = type("Simulation", (), {"loss": 0.0, "unmet_demand": 0.0})()
 
-    async def fail_send(self, *, account, model, request_id):
+    async def fail_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         raise AssertionError("reconciled warmup log should prevent a second probe")
 
@@ -624,7 +708,7 @@ async def test_scheduler_reconciles_success_log_shadowed_by_a_later_error_row(mo
     forecast = type("Forecast", (), {"peak_slot_start": None, "peak_demand_units": 0.0})()
     simulation = type("Simulation", (), {"loss": 0.0, "unmet_demand": 0.0})()
 
-    async def fail_send(self, *, account, model, request_id):
+    async def fail_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         raise AssertionError("a shadowed success log must still prevent a second probe")
 
@@ -908,6 +992,8 @@ async def test_concurrent_initial_free_quota_claims_allow_one_sliding_deadline(
                 after_secondary={candidate.id: monthly},
                 previous_plan_types={candidate.id: "free"},
                 refresh_started_at=refresh_started_at,
+                usage_limit_secondary={},
+                usage_limit_monthly={},
             )
 
     await asyncio.gather(replica(first_reset_at), replica(first_reset_at + 60))

@@ -27,6 +27,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -52,6 +53,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -79,6 +81,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -112,6 +115,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -140,6 +144,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -172,10 +177,11 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Force probe" }));
+    await user.click(screen.getByRole("button", { name: "Test account" }));
 
     expect(onProbe).toHaveBeenCalledWith(account.accountId);
     expect(onProbe).toHaveBeenCalledTimes(1);
@@ -202,10 +208,11 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onUsageLimitChange={vi.fn()}
         />,
       );
 
-      const button = screen.getByRole("button", { name: "Force probe" });
+      const button = screen.getByRole("button", { name: "Test account" });
       expect(button).toBeDisabled();
 
       await user.click(button);
@@ -234,10 +241,11 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
-    const button = screen.getByRole("button", { name: "Force probe" });
+    const button = screen.getByRole("button", { name: "Test account" });
     expect(button).toBeDisabled();
 
     await user.click(button);
@@ -267,6 +275,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 
@@ -299,6 +308,7 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onUsageLimitChange={vi.fn()}
         />,
       );
 
@@ -334,6 +344,7 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onUsageLimitChange={vi.fn()}
         />,
       );
 
@@ -364,6 +375,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onUsageLimitChange={vi.fn()}
       />,
     );
 

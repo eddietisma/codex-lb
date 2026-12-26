@@ -41,8 +41,6 @@ from app.core.middleware.multipart_content_encoding import (
 )
 from app.core.middleware.request_body_limit import (
     REQUEST_BODY_TOO_LARGE_MESSAGE,
-    LargeNativeResponsesBodyBusy,
-    large_native_responses_busy_response,
     request_body_limit_was_exceeded,
     request_ingress_error_response,
 )
@@ -385,8 +383,6 @@ def add_exception_handlers(app: FastAPI) -> None:
         request: Request,
         exc: StarletteHTTPException,
     ) -> Response:
-        if isinstance(exc, LargeNativeResponsesBodyBusy):
-            return large_native_responses_busy_response(request, exc)
         if request_body_limit_was_exceeded(request):
             return request_ingress_error_response(
                 request,

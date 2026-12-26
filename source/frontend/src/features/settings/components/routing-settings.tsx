@@ -47,6 +47,7 @@ const WEEKLY_PACE_SMOOTHING_OPTIONS = [
 ] as const;
 
 const STRATEGY_GUIDE_VALUES: Record<string, string> = {
+  weeklyFirst: "weekly_first",
   capacityWeighted: "capacity_weighted",
   relativeAvailability: "relative_availability",
   usageWeighted: "usage_weighted",
@@ -386,8 +387,9 @@ export function RoutingSettings({
   const limitWarmupCooldownValid = Number.isInteger(parsedLimitWarmupCooldown) && parsedLimitWarmupCooldown >= 60;
   const parsedLimitWarmupExhaustedThreshold = Number(draft.limitWarmupExhaustedThreshold);
   const limitWarmupExhaustedThresholdValid =
+    draft.limitWarmupExhaustedThreshold.trim() !== "" &&
     Number.isFinite(parsedLimitWarmupExhaustedThreshold) &&
-    parsedLimitWarmupExhaustedThreshold > 0 &&
+    parsedLimitWarmupExhaustedThreshold >= 0 &&
     parsedLimitWarmupExhaustedThreshold <= 100;
   const parsedLimitWarmupIdleThreshold = Number(draft.limitWarmupIdleThreshold);
   const limitWarmupIdleThresholdValid =
@@ -396,7 +398,7 @@ export function RoutingSettings({
     parsedLimitWarmupIdleThreshold <= 100;
   const limitWarmupFieldsChanged =
     draft.limitWarmupModel.trim() !== settings.limitWarmupModel ||
-    draft.limitWarmupPrompt.trim() !== settings.limitWarmupPrompt ||
+    draft.limitWarmupPrompt !== settings.limitWarmupPrompt ||
     (limitWarmupExhaustedThresholdValid &&
       parsedLimitWarmupExhaustedThreshold !== settings.limitWarmupExhaustedThresholdPercent) ||
     (limitWarmupIdleThresholdValid &&
@@ -405,8 +407,8 @@ export function RoutingSettings({
   const limitWarmupFieldsValid =
     draft.limitWarmupModel.trim().length > 0 &&
     draft.limitWarmupModel.trim().length <= LIMIT_WARMUP_MODEL_MAX_LENGTH &&
-    draft.limitWarmupPrompt.trim().length > 0 &&
-    draft.limitWarmupPrompt.trim().length <= LIMIT_WARMUP_PROMPT_MAX_LENGTH &&
+    draft.limitWarmupPrompt.length > 0 &&
+    draft.limitWarmupPrompt.length <= LIMIT_WARMUP_PROMPT_MAX_LENGTH &&
     limitWarmupExhaustedThresholdValid &&
     limitWarmupIdleThresholdValid &&
     limitWarmupCooldownValid;
@@ -603,6 +605,7 @@ export function RoutingSettings({
             </div>
             <div className="grid gap-2 md:grid-cols-2">
               {[
+                "weeklyFirst",
                 "capacityWeighted",
                 "relativeAvailability",
                 "usageWeighted",
@@ -648,6 +651,32 @@ export function RoutingSettings({
               })}
             </div>
             <p className="text-xs text-muted-foreground">{t("settings.routing.strategy.safetyNote")}</p>
+          </div>
+
+          <div className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="max-w-2xl">
+              <p className="text-sm font-medium">{t("settings.routing.subagents.label")}</p>
+              <p className="text-xs text-muted-foreground">{t("settings.routing.subagents.description")}</p>
+            </div>
+            <Select
+              value={settings.subagentAccountPreference}
+              onValueChange={(value) =>
+                save({
+                  subagentAccountPreference: value as DashboardSettings["subagentAccountPreference"],
+                })
+              }
+            >
+              <SelectTrigger className="h-8 w-full text-xs sm:w-72" disabled={busy} aria-label={t("settings.routing.subagents.label")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                {(["off", "parent_bound_only", "always"] as const).map((value) => (
+                  <SelectItem key={value} value={value}>
+                    {t(`settings.routing.subagents.options.${value}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="space-y-3 p-3">
@@ -1438,7 +1467,7 @@ export function RoutingSettings({
                       <span className="text-[11px] font-medium text-muted-foreground whitespace-nowrap">{t("settings.routing.limitWarmup.resetConfirmed.thresholdLabel")}</span>
                       <Input
                         type="number"
-                        min={1}
+                        min={0}
                         max={100}
                         step={0.1}
                         inputMode="decimal"
@@ -1505,7 +1534,7 @@ export function RoutingSettings({
                     onClick={() =>
                       void save({
                         limitWarmupModel: draft.limitWarmupModel.trim(),
-                        limitWarmupPrompt: draft.limitWarmupPrompt.trim(),
+                        limitWarmupPrompt: draft.limitWarmupPrompt,
                         limitWarmupExhaustedThresholdPercent: parsedLimitWarmupExhaustedThreshold,
                         limitWarmupIdleThresholdPercent: parsedLimitWarmupIdleThreshold,
                         limitWarmupCooldownSeconds: parsedLimitWarmupCooldown,

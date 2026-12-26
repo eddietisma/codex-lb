@@ -75,11 +75,9 @@ export function ApiKeyInfo({
 					<dd className="font-medium">{trafficClass}</dd>
 				</div>
 				{enforcedModel ? (
-					<div className="flex items-start justify-between gap-2">
-						<dt className="shrink-0 text-muted-foreground">{t("apiKeys.form.enforcedModel")}</dt>
-						<dd className="min-w-0 space-y-1 break-all text-right font-mono font-medium">
-							{enforcedModel.split(",").map((rule) => <div key={rule}>{rule.trim()}</div>)}
-						</dd>
+					<div className="flex items-center justify-between gap-2">
+						<dt className="text-muted-foreground">{t("apiKeys.form.enforcedModel")}</dt>
+						<dd className="font-mono font-medium">{enforcedModel}</dd>
 					</div>
 				) : null}
 				{enforcedEffort ? (
@@ -166,7 +164,7 @@ export function ApiKeyInfo({
 							<div key={limit.id} className="space-y-1 pl-2">
 								<div className="flex items-center justify-between gap-2 text-xs tabular-nums">
 									<span className="text-muted-foreground">
-										{t(`apis.keyInfo.limitTypes.${limit.limitType}`, { defaultValue: LIMIT_TYPE_LABEL[limit.limitType] })} ({limit.limitWindow},{" "}
+										{t(`apis.keyInfo.limitTypes.${limit.limitType}`, { defaultValue: LIMIT_TYPE_LABEL[limit.limitType] })} ({t(`apiKeys.limitWindows.${limit.limitWindow}`)},{" "}
 										{modelFilter})
 									</span>
 									<span className="font-medium">

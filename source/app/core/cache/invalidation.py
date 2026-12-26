@@ -16,6 +16,7 @@ from app.core.metrics.prometheus import (
     cache_invalidation_bump_failures_total,
     cache_invalidation_poll_failures_total,
 )
+from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.db.models import CacheInvalidation
 from app.db.session import close_session
 
@@ -57,6 +58,49 @@ _POLL_FAILURES_WARNING_THRESHOLD = 3
 _POLL_FAILURES_ERROR_THRESHOLD = 10
 
 
+async def bump_cache_invalidation_in_transaction(session: AsyncSession, namespace: str) -> None:
+    """Increment ``namespace`` in the caller's transaction without committing.
+
+    Mutation paths that must publish cache invalidation atomically with durable
+    state use this helper so cancellation cannot commit one without the other.
+    Ordinary callers should continue using :meth:`CacheInvalidationPoller.bump`.
+    """
+
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        stmt = (
+            pg_insert(CacheInvalidation)
+            .values(namespace=namespace, version=1)
+            .on_conflict_do_update(
+                index_elements=[CacheInvalidation.namespace],
+                set_={"version": CacheInvalidation.version + 1},
+            )
+        )
+        await session.execute(stmt)
+        return
+    if dialect == "sqlite":
+        stmt = (
+            sqlite_insert(CacheInvalidation)
+            .values(namespace=namespace, version=1)
+            .on_conflict_do_update(
+                index_elements=[CacheInvalidation.namespace],
+                set_={"version": CacheInvalidation.version + 1},
+            )
+        )
+        await session.execute(stmt)
+        return
+
+    existing = await session.scalar(select(CacheInvalidation).where(CacheInvalidation.namespace == namespace))
+    if existing is None:
+        session.add(CacheInvalidation(namespace=namespace, version=1))
+        return
+    await session.execute(
+        update(CacheInvalidation)
+        .where(CacheInvalidation.namespace == namespace)
+        .values(version=CacheInvalidation.version + 1)
+    )
+
+
 class CacheInvalidationPoller:
     def __init__(
         self,
@@ -68,6 +112,7 @@ class CacheInvalidationPoller:
         self._known_versions: dict[str, int] = {}
         self._callbacks: dict[str, list[InvalidationCallback]] = {}
         self._pending_bumps: set[str] = set()
+        self._pending_local_bumps: set[str] = set()
         self._consecutive_poll_failures = 0
         self._poll_initialized = False
         self._task: asyncio.Task[None] | None = None
@@ -150,11 +195,7 @@ class CacheInvalidationPoller:
         if not self._task:
             return
         self._stop.set()
-        self._task.cancel()
-        try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
+        await stop_task_after_grace(self._task)
         self._task = None
 
     def request_bump(self, namespace: str) -> None:
@@ -167,6 +208,17 @@ class CacheInvalidationPoller:
         """
         self._pending_bumps.add(namespace)
 
+    def request_bump_local(self, namespace: str) -> None:
+        """Enqueue a coalesced bump for a namespace already invalidated locally."""
+        self._pending_bumps.add(namespace)
+        self._pending_local_bumps.add(namespace)
+
+    def _requeue_bump(self, namespace: str, *, local: bool) -> None:
+        if local:
+            self.request_bump_local(namespace)
+        else:
+            self.request_bump(namespace)
+
     async def bump(self, namespace: str) -> bool:
         """Publish now, retaining unfinished work for a later poll cycle.
 
@@ -175,7 +227,9 @@ class CacheInvalidationPoller:
         interrupted write may already have committed; a redundant retry is
         safe, while losing its invalidation is not.
         """
+        requeue_local = namespace in self._pending_local_bumps
         self._pending_bumps.discard(namespace)
+        self._pending_local_bumps.discard(namespace)
         succeeded = False
         try:
             for attempt in range(_BUMP_RETRY_ATTEMPTS):
@@ -196,7 +250,7 @@ class CacheInvalidationPoller:
             # Synchronous cleanup also covers cancellation during retry backoff
             # and session cleanup without swallowing the cancellation.
             if not succeeded:
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=requeue_local)
 
     async def bump_local(self, namespace: str) -> bool:
         """Bump a namespace this replica has ALREADY invalidated locally.
@@ -237,39 +291,7 @@ class CacheInvalidationPoller:
     async def _bump_once(self, namespace: str) -> None:
         session = self._session_factory()
         try:
-            dialect = session.get_bind().dialect.name
-            if dialect == "postgresql":
-                stmt = (
-                    pg_insert(CacheInvalidation)
-                    .values(namespace=namespace, version=1)
-                    .on_conflict_do_update(
-                        index_elements=[CacheInvalidation.namespace],
-                        set_={"version": CacheInvalidation.version + 1},
-                    )
-                )
-                await session.execute(stmt)
-            elif dialect == "sqlite":
-                stmt = (
-                    sqlite_insert(CacheInvalidation)
-                    .values(namespace=namespace, version=1)
-                    .on_conflict_do_update(
-                        index_elements=[CacheInvalidation.namespace],
-                        set_={"version": CacheInvalidation.version + 1},
-                    )
-                )
-                await session.execute(stmt)
-            else:
-                existing = await session.scalar(
-                    select(CacheInvalidation).where(CacheInvalidation.namespace == namespace)
-                )
-                if existing is None:
-                    session.add(CacheInvalidation(namespace=namespace, version=1))
-                else:
-                    await session.execute(
-                        update(CacheInvalidation)
-                        .where(CacheInvalidation.namespace == namespace)
-                        .values(version=CacheInvalidation.version + 1)
-                    )
+            await bump_cache_invalidation_in_transaction(session, namespace)
             await session.commit()
         finally:
             await close_session(session)
@@ -296,16 +318,20 @@ class CacheInvalidationPoller:
 
     async def _flush_pending_bumps(self) -> None:
         for namespace in sorted(self._pending_bumps):
+            is_local = namespace in self._pending_local_bumps
             try:
-                await self.bump(namespace)
+                if is_local:
+                    await self.bump_local(namespace)
+                else:
+                    await self.bump(namespace)
             except asyncio.CancelledError:
                 # Defensive if bump() is replaced: cancellation still retains
                 # the current namespace and propagates to the flush owner.
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=is_local)
                 raise
             except Exception:
                 # An abnormal raise must not starve later namespaces.
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=is_local)
                 logger.warning(
                     "cache_invalidation flush bump raised for namespace %s; kept pending",
                     _NAMESPACE_LOG_LABELS.get(namespace, "unknown"),

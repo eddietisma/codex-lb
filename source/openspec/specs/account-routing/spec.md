@@ -2,7 +2,9 @@
 
 ## Purpose
 Defines how the proxy chooses which account serves a request and how upstream feedback changes that choice. It covers the selection strategies operators can pick (relative availability, sequential and reset drain, single-account, manual and additional-quota policies, reset-window preference), how rate-limit, overload, and error signals scope penalties to the responsible account, and which of those signals must be shared across replicas versus kept replica-local. The goal is to spend pooled quota deliberately while never leaving a request routed to an account that cannot serve it.
+
 ## Requirements
+
 ### Requirement: Relative availability routing
 
 The proxy account selector SHALL support a `relative_availability` routing strategy. The strategy SHALL evaluate only accounts that have passed the existing eligibility, health-tier, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates. Re-authentication-required accounts SHALL be treated as hard-blocked routing candidates, the same as paused and deactivated accounts. For each candidate, it SHALL compute a raw score from remaining secondary-window credits divided by seconds until the secondary-window reset, using bounded fallbacks for unknown or near-immediate reset times, and SHALL select from the highest weighted candidates according to the configured power and top-K cutoff.
@@ -53,16 +55,27 @@ The proxy account selector SHALL support a `sequential_drain` routing strategy. 
 - **THEN** the selector chooses the next-lowest usable capacity account
 
 ### Requirement: Reset drain routing
-The proxy account selector SHALL support a `reset_drain` routing strategy. The strategy SHALL evaluate only accounts that pass the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates, then prefer usable accounts whose secondary quota reset is nearest. When secondary reset data is unavailable, it SHALL fall back to the primary reset time. Within the same reset bucket, it SHALL prefer the account with more remaining usable quota.
+The proxy account selector SHALL support `reset_drain` for accounts passing the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates. It SHALL prefer the earliest whole-hour reset bucket relative to selection time, using the secondary reset or primary reset when secondary reset data is unavailable. Within a bucket it SHALL prefer the account with more remaining usable quota.
 
 #### Scenario: Soonest resetting usable account is selected
 - **GIVEN** multiple healthy eligible accounts with usable quota
-- **AND** their secondary quota windows reset at different times
+- **AND** their secondary quota windows reset in different whole-hour buckets
 - **WHEN** account selection uses `reset_drain`
-- **THEN** the usable account with the nearest secondary reset is selected
+- **THEN** the usable account in the earliest reset bucket is selected
+
+#### Scenario: Earlier same-day reset outranks remaining quota
+- **GIVEN** two healthy eligible accounts reset in 2 hours and 20 hours respectively
+- **AND** the account resetting in 2 hours has less remaining usable quota
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 2 hours is selected
+
+#### Scenario: Whole-hour boundary separates reset buckets
+- **GIVEN** two healthy eligible accounts reset in 3599 seconds and 3600 seconds respectively
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 3599 seconds is selected regardless of the other account's higher remaining quota
 
 #### Scenario: Same-reset accounts drain higher remaining quota first
-- **GIVEN** multiple healthy eligible accounts in the same reset bucket
+- **GIVEN** multiple healthy eligible accounts in the same whole-hour reset bucket
 - **WHEN** account selection uses `reset_drain`
 - **THEN** the account with more remaining usable quota is selected
 
@@ -163,11 +176,12 @@ file-backed responses, Codex control requests, and sticky fallback selection.
 
 ### Requirement: Foreground routing treats local usage snapshots as non-authoritative
 
-Foreground proxy account selection MUST NOT reject an otherwise active account solely because local standard usage snapshots, synthetic planner costs, or inferred budget pressure report that the account has reached or exceeded 100 percent usage. Such local usage data MAY influence ranking, health/drain decisions, opportunistic burn policy, dashboards, and diagnostics, but it MUST NOT be reported as upstream rate limiting and MUST NOT produce `no_accounts` before an upstream attempt when no explicit local policy or local capacity guard is exhausted.
+Unless an enabled account usage-limit policy explicitly blocks the account, foreground proxy account selection MUST NOT reject an otherwise active account solely because local standard usage snapshots, synthetic planner costs, or inferred budget pressure report that the account has reached or exceeded 100 percent usage. Such local usage data MAY influence ranking, health/drain decisions, opportunistic burn policy, dashboards, and diagnostics, but it MUST NOT be reported as upstream rate limiting and MUST NOT produce `no_accounts` before an upstream attempt when no explicit local policy or local capacity guard is exhausted.
 
 #### Scenario: Active account at local primary usage exhaustion is still selectable
 
 - **GIVEN** an upstream account is persisted as active
+- **AND** its account usage-limit policy is disabled
 - **AND** its latest local primary usage snapshot reports 100 percent usage with a future reset
 - **WHEN** foreground account selection evaluates the account
 - **THEN** the account remains eligible for upstream routing
@@ -176,6 +190,7 @@ Foreground proxy account selection MUST NOT reject an otherwise active account s
 #### Scenario: Active account at local secondary usage exhaustion is still selectable
 
 - **GIVEN** an upstream account is persisted as active
+- **AND** its account usage-limit policy is disabled
 - **AND** its latest local secondary usage snapshot reports 100 percent usage with a future reset
 - **WHEN** foreground account selection evaluates the account
 - **THEN** the account remains eligible for upstream routing
@@ -184,6 +199,7 @@ Foreground proxy account selection MUST NOT reject an otherwise active account s
 #### Scenario: Advisory usage reset is not persisted as an account block
 
 - **GIVEN** an upstream account is persisted as active
+- **AND** its account usage-limit policy is disabled
 - **AND** its latest local usage snapshot reports 100 percent usage with a future reset
 - **WHEN** foreground account selection evaluates and persists selection state for the active account
 - **THEN** the account-level blocking reset remains unset
@@ -283,18 +299,18 @@ When a fresh applicable exhausted sample omits reset metadata, an elapsed fallba
 
 ### Requirement: Upstream rejections of the request payload are account neutral
 
-When upstream rejects a request because of the request payload itself, the proxy MUST NOT mutate the selected account's health: it MUST NOT record a transient account error, a rate-limit penalty, a quota penalty, or a permanent failure for that account. An upstream failure qualifies as a payload rejection only when it would reproduce identically on every account. The proxy MUST decide membership from the classified upstream message, never from the `invalid_request_error` code alone, and MUST require the upstream HTTP status to be 400 whenever a status is known. An upstream missing-tool-output rejection — the `invalid_request_error` whose message identifies a tool call with no matching tool output — MUST qualify. The proxy MUST also leave account health untouched for the model-entitlement rejection `The '<model>' model is not supported when using Codex with a ChatGPT account.`: that rejection is scoped to the named model and is not evidence about the account's ability to serve the models it is entitled to. Because upstream delivers that rejection on the streaming path with neither an error `code` nor an error `type`, which normalizes to the `upstream_error` fallback, the proxy MUST decide it from the message and the 400 status alone and MUST NOT require a particular normalized error code. Skipping the penalty MUST be logged so the decision is observable, and MUST NOT change the failure classification, the failover decision, or the status and body returned to the client.
+Payload-wide rejections that would reproduce identically on every account MUST leave account health unchanged. The proxy MUST decide membership from the classified message, not the `invalid_request_error` code alone, and require HTTP 400 when a status is known. Exact `model_not_found` is model-scoped when it reaches health classification, regardless of status. Code-less legacy entitlement messages remain status-scoped; generic HTTP 5xx normalization to `server_error` keeps existing health handling. Neutrality MUST be logged and MUST NOT change failure classification, failover, or client status/body.
 
 #### Scenario: Missing-tool-output rejection leaves account health untouched
 
-- **GIVEN** account A is selected for a request whose input references a tool call with no matching tool output
+- **GIVEN** account A is selected for input with a tool call missing its matching tool output
 - **WHEN** upstream returns HTTP 400 `invalid_request_error` with a missing-tool-output message
-- **THEN** the proxy does not increment account A's transient error count and does not mark it rate-limited, quota-exceeded, or permanently failed
-- **AND** the failure is still classified `non_retryable` and surfaced to the client unchanged
+- **THEN** account A receives no transient error, rate-limit, quota, or permanent-failure update
+- **AND** the original non-retryable error is surfaced unchanged
 
 #### Scenario: Repeated client payload rejection cannot starve unrelated sessions
 
-- **GIVEN** one client repeatedly re-sends the same payload that upstream rejects for a missing tool output
+- **GIVEN** one client repeatedly re-sends the same payload rejected for missing tool output
 - **WHEN** those requests are served by accounts shared with other sessions
 - **THEN** no serving account enters error backoff because of that payload
 - **AND** a session hard-pinned to one of those accounts is not failed with a saturated-hard-affinity selection error caused by that payload
@@ -302,35 +318,59 @@ When upstream rejects a request because of the request payload itself, the proxy
 #### Scenario: Model-entitlement rejection leaves account health untouched
 
 - **GIVEN** account A is selected for a model it is not entitled to use
-- **WHEN** upstream returns HTTP 400 stating the model is not supported when using Codex with a ChatGPT account, with the error code normalized to `upstream_error` or to `invalid_request_error`
-- **THEN** the proxy does not increment account A's transient error count and does not mark it rate-limited, quota-exceeded, or permanently failed
+- **WHEN** upstream returns the legacy message with no upstream code or type and HTTP 400 (locally normalized to `upstream_error` or `invalid_request_error`), or a statusless stream frame
+- **THEN** account A receives no health penalty
 - **AND** the skip is logged
 
 #### Scenario: Model-entitlement rejection still fails over
 
 - **GIVEN** account A returned the model-entitlement rejection for the requested model
 - **WHEN** the proxy classifies that failure
-- **THEN** the classification and failover decision are unchanged, so an account with a different entitlement is still attempted
-- **AND** the status and body returned to the client when every attempt is exhausted are unchanged
+- **THEN** the classification and failover decision remain unchanged, so an account with a different entitlement is still attempted
+- **AND** status and body returned when every attempt is exhausted remain unchanged
 
 #### Scenario: A model no source can serve cannot poison subscription accounts
 
-- **GIVEN** a model that resolves to no enabled model source and therefore reaches subscription account selection
-- **WHEN** a client polls that model repeatedly and every subscription account returns the model-entitlement rejection
+- **GIVEN** a model resolves to no enabled source and therefore reaches subscription account selection
+- **WHEN** a client polls repeatedly and every subscription account returns the legacy entitlement rejection
 - **THEN** no serving account enters error backoff because of those rejections
 - **AND** unrelated traffic hard-pinned to those accounts is not denied with a continuity-owner-unavailable or no-available-accounts selection error caused by them
 
+#### Scenario: Exact model_not_found code is health-neutral
+
+- **GIVEN** account A is selected
+- **WHEN** health classification receives exact code `model_not_found` with a non-400 status
+- **THEN** account A receives no transient error, rate-limit, quota, or permanent-failure update
+
 #### Scenario: Model-entitlement rejection still penalizes the account
 
-- **GIVEN** account A is selected for a request
-- **WHEN** upstream fails with a non-400 status whose message matches the model-entitlement rejection
-- **THEN** the proxy records the account-health penalty for account A as before, because only a genuine HTTP 400 qualifies as the model-scoped rejection
+- **GIVEN** account A is selected and no exact `model_not_found` code is present
+- **WHEN** upstream returns a non-400 failure with the legacy entitlement message
+- **THEN** account A's existing health penalty remains in effect; only HTTP 400 qualifies for legacy message-based neutrality
 
 #### Scenario: A genuine upstream failure still penalizes the account
 
-- **GIVEN** account A is selected for a request
-- **WHEN** upstream fails with an `upstream_error` whose message is not the model-entitlement rejection
-- **THEN** the proxy records the account-health penalty for account A as before
+- **GIVEN** account A is selected
+- **WHEN** upstream returns `upstream_error` with a different message
+- **THEN** account A receives the existing health penalty
+
+### Requirement: Compact model rejection failover preserves payload ownership
+
+Compact `model_not_found` failover MUST require the serialized compact body to pass the account-neutral replay check. Non-neutral compact requests MUST stay on the selected account; the rejection remains health-neutral.
+
+#### Scenario: Non-neutral compact request stays on its account
+
+- **GIVEN** a compact payload contains an account-bound reasoning item
+- **WHEN** the selected account returns `model_not_found` and another account is eligible
+- **THEN** the request is not sent to another account
+- **AND** the original model rejection is returned without an account-health penalty
+
+#### Scenario: Neutral compact request may use another entitlement
+
+- **GIVEN** a compact payload passes the account-neutral replay check
+- **WHEN** the selected account returns `model_not_found` before output and another account is eligible
+- **THEN** bounded failover may select that account without penalizing the rejected account
+
 
 ### Requirement: Stale in-memory account sessions must not stay routable
 
@@ -840,6 +880,379 @@ an owner, or fall back to an ordinary account.
 - **THEN** selection receives the same scope, strategy, ownership, admission,
   and retry inputs as before this change
 
+### Requirement: Accounts have a reversible usage-limit policy
+
+Each account SHALL support an optional default maximum used percentage, optional 5-hour and weekly override percentages, and one enabled flag. Each percentage MUST be greater than 0 and at most 100, and the API MUST reject other values. The policy SHALL default to disabled for new and existing accounts. In an update, an omitted percentage MUST keep its stored value, null MUST clear it, and a number MUST replace it. An enabled update MUST leave at least one stored percentage; otherwise it MUST be rejected without changing the stored policy. Disabling SHALL keep the saved percentages, and removal SHALL clear all of them and disable the policy. The API MUST commit the policy and invalidate local selection inputs before it acknowledges the update.
+
+#### Scenario: Operator disables and re-enables a saved policy
+
+- **GIVEN** an account has an enabled maximum usage of 10 percent
+- **WHEN** the operator disables the policy and later re-enables it by sending only the enabled flag
+- **THEN** routing ignores the policy while it is disabled
+- **AND** the saved 10 percent applies again once it is re-enabled
+
+#### Scenario: Stale dashboard toggles without reverting newer values
+
+- **GIVEN** a dashboard loaded a maximum of 10 percent
+- **AND** another client changed the stored maximum to 20 percent
+- **WHEN** the stale dashboard toggles the policy by sending only the enabled flag
+- **THEN** the stored maximum remains 20 percent
+
+#### Scenario: Re-enabling a removed policy fails
+
+- **GIVEN** a dashboard cached a disabled policy that another client has since removed
+- **WHEN** the stale dashboard enables the policy
+- **THEN** the request is rejected
+- **AND** no cached percentage is restored
+
+### Requirement: Usage-limit thresholds apply per normalized window
+
+After weekly-only and monthly-only account shapes are normalized, an override SHALL replace the default only for the window whose duration matches it: 300 minutes for the 5-hour override and 10080 minutes for the weekly override. Monthly and other windows SHALL use only the default. A window without an override SHALL inherit the default, and a window with neither SHALL be unrestricted. A window SHALL reach its limit when its current used percentage is greater than or equal to its effective threshold. When historical monthly and normalized weekly-only shapes coexist, observations from fetches further apart than the shared sibling-fetch margin MUST be ordered by `recorded_at`; closer observations MUST use quota metadata and reset-deadline precedence, and the weekly-primary shape MUST win an exact tie.
+
+#### Scenario: Unequal window thresholds
+
+- **GIVEN** a default of 80, a 5-hour override of 70, and a weekly override of 90
+- **WHEN** current 5-hour usage is 65 percent and weekly usage is 75 percent
+- **THEN** the account remains available
+
+#### Scenario: Equality reaches the limit
+
+- **GIVEN** an enabled maximum usage of 10 percent
+- **WHEN** the current weekly observation is exactly 10 percent used
+- **THEN** the policy state is `reached`
+
+#### Scenario: Weekly override does not govern monthly usage
+
+- **WHEN** only a weekly override is enabled on a monthly-only account
+- **THEN** monthly usage remains unrestricted
+
+#### Scenario: Fresh weekly shape supersedes elapsed monthly telemetry
+
+- **GIVEN** a monthly-capable account has an old elapsed monthly observation
+- **AND** a later weekly-only primary observation reports usage below the maximum
+- **WHEN** the policy is evaluated
+- **THEN** it uses the weekly observation and the policy state is `available`
+
+### Requirement: Enabled usage limits fail closed without current data
+
+An enabled policy MUST evaluate to `data_unavailable` when a window with an effective threshold has no current observation, only a stale observation, or no used percentage. Elapsed window rows MUST NOT count as exhaustion evidence. Windows without an effective threshold MUST NOT block the policy, and an unknown-duration placeholder alone MUST NOT establish an unrestricted account shape. An enabled override MUST require a current matching observation unless the plan has known zero capacity for that window or the account has a normalized monthly-only shape.
+
+For an account whose policy is enabled when the poll returns, a successful usage poll without standard windows MUST supersede older standard observations in every applicable slot, including a weekly window stored in the primary slot, a reported window without a used percentage MUST supersede the older observation in its slot, and selection inputs MUST be invalidated. An account without an enabled policy MUST keep its stored observations and its disabled-policy routing behavior. Once standard telemetry commits for an enabled policy, cancellation of a later read in the same refresh MUST NOT skip selection invalidation, and a cancelled policy read MUST invalidate conservatively before cancellation propagates.
+
+#### Scenario: Missing observations block the account
+
+- **GIVEN** an account has an enabled policy and no current standard observation
+- **WHEN** the selector evaluates the account
+- **THEN** the account is not selected and its state is `data_unavailable`
+
+#### Scenario: Override has no current matching observation
+
+- **GIVEN** an enabled 5-hour override on a plan with positive or unknown 5-hour capacity
+- **WHEN** the 5-hour observation is absent or its reset has elapsed, while the weekly observation is fresh
+- **THEN** the policy state is `data_unavailable`
+
+#### Scenario: Capped account loses standard telemetry
+
+- **GIVEN** an enabled policy has fresh standard observations below its threshold
+- **WHEN** a successful poll returns no standard windows
+- **THEN** the dashboard reports `data_unavailable`
+- **AND** selection rejects the account with `account_usage_limit_reached`
+
+#### Scenario: Post-commit policy read is cancelled
+
+- **GIVEN** a below-limit observation is cached for an enabled policy
+- **WHEN** a blocking observation commits and the following policy read is cancelled
+- **THEN** local selection inputs are invalidated before cancellation propagates
+- **AND** no new work is authorized from the old observation
+
+### Requirement: Enabled usage limits gate account selection
+
+An account whose enabled policy is `reached` or `data_unavailable` MUST be excluded after upstream status, quota, and cooldown checks and before error-backoff classification, sticky affinity, single-account routing, manual routing policy, additional-quota routing, health-tier selection, backoff fallback, fair-share capacity accounting, and every routing strategy. Additional-quota routing MUST NOT bypass the standard policy. Excluded accounts MUST contribute no fair-share stream capacity or lease and key counters. A policy block MUST NOT change the account's persisted upstream status.
+
+When every otherwise eligible candidate is excluded by its policy, including a hard-sticky owner whose peers form a congested pool, selection MUST return `account_usage_limit_reached` with HTTP 429, type `rate_limit_error`, and no upstream reset deadline. It MUST NOT report an upstream rate limit or a fair-share denial, even when other accounts are upstream rate-limited or quota-exceeded. Opportunistic admission MUST NOT rewrite the code to `rate_limit_exceeded`, and the all-blocked path MUST honor caller inputs that disable pool-exhaustion errors or widen the exhaustion-evidence pool. An account that is itself upstream exhausted MUST keep the public `usage_limit_reached` error and its reset metadata. Direct HTTP Responses requests, streaming and nonstreaming, and backend SSE terminal events MUST use the same code and type.
+
+#### Scenario: Another account is selected below the limit
+
+- **GIVEN** account A has reached its maximum usage
+- **AND** account B is otherwise eligible and below its maximum
+- **WHEN** the proxy selects an account
+- **THEN** it selects account B and no fallback selects account A
+
+#### Scenario: Additional quota does not bypass the policy
+
+- **GIVEN** account A has additional quota for the requested model and has reached its standard maximum usage
+- **WHEN** gated-model routing ignores standard upstream quota status
+- **THEN** account A remains excluded
+
+#### Scenario: Reset usage makes the account eligible again
+
+- **GIVEN** an account was excluded because a window reached its maximum
+- **WHEN** a post-reset observation reports every limited window below its threshold
+- **THEN** the account becomes eligible without any policy change
+
+#### Scenario: Mixed pools report the local policy error
+
+- **GIVEN** one otherwise eligible account is `reached` or `data_unavailable`
+- **AND** another account is upstream rate-limited and therefore not a candidate
+- **WHEN** no account can be selected
+- **THEN** selection returns `account_usage_limit_reached`
+
+#### Scenario: Hard-sticky owner policy precedes peer fair share
+
+- **GIVEN** a hard-sticky owner is `reached` and the other eligible accounts are congested for the API key
+- **WHEN** the proxy re-evaluates the owner
+- **THEN** selection returns `account_usage_limit_reached` without waiting for peer capacity
+- **AND** the sticky mapping is unchanged
+
+#### Scenario: Upstream exhaustion keeps its public error
+
+- **GIVEN** an account is upstream quota-exceeded with reset metadata and its local policy is also reached
+- **WHEN** no account can be selected
+- **THEN** the public error remains `usage_limit_reached` with HTTP 429 and the upstream reset metadata
+
+#### Scenario: HTTP Responses request is denied by policy
+
+- **WHEN** a streaming or nonstreaming HTTP Responses request is denied solely by an enabled policy
+- **THEN** it returns HTTP 429 with code `account_usage_limit_reached` and type `rate_limit_error`
+- **AND** nothing is dispatched upstream
+
+### Requirement: Disabled policies preserve routing-pool semantics
+
+When every policy is disabled, the usage-policy and concurrency-cap projections MUST preserve canonical routing, backoff fallback, and terminal-error semantics. Administratively unavailable and policy-blocked accounts MUST NOT contribute fair-share capacity or become selectable, and the evidence needed for canonical fallback and terminal errors MUST remain available independently of those projections. Opportunistic admission MUST keep its cap-before-upstream-exhaustion error precedence for accounts that no policy blocks, and cap exhaustion MUST NOT mask a policy denial.
+
+#### Scenario: Backoff owner with an excluded peer
+
+- **GIVEN** an active account in error backoff is below its concurrency cap
+- **AND** its only peer is paused, or is excluded by public account loading, and every policy is disabled
+- **WHEN** the pool is projected for usage policy and concurrency admission
+- **THEN** the established backoff fallback behaves as before the feature
+- **AND** the peer contributes no fair-share capacity
+
+#### Scenario: Upstream quota evidence is retained
+
+- **GIVEN** a backoff owner has a rate-limited or quota-exceeded peer in the loaded pool
+- **WHEN** ordinary or soft-sticky routing evaluates the pool with every policy disabled
+- **THEN** the established backoff fallback remains available
+
+### Requirement: Shared transports authorize every new turn
+
+Each new logical HTTP bridge turn, synthetic bridge prewarm, and `response.create` on an existing proxy WebSocket MUST re-evaluate the pinned account's policy before dispatch, including when a bridge keeps or reacquires its stream lease. The final check MUST run after the waits for serialized dispatch, durable continuity preparation, and, on a WebSocket, response-create lease acquisition. A WebSocket MUST also check before lease acquisition so that concurrency exhaustion cannot hide a policy denial. Authorization reads MUST NOT hold the bridge pending-response lock, and each read MUST have a five-second deadline.
+
+A blocking policy MUST reject only the unsent work with `account_usage_limit_reached` and release its queue, waiter, lease, reservation, and gate accounting. Already-dispatched work MUST keep its ownership and settlement. A bridge MUST retire after its admitted turns drain; a WebSocket MUST keep its shared upstream. A failed or timed-out read MUST reject the new work with HTTP 503 `account_usage_limit_authorization_failed` without retiring the transport, and its request log MUST NOT record an upstream status code.
+
+A missing, paused, or deactivated owner, or a `reauth_required` owner whose stored access token is known to be expired, MUST fail the new turn as owner-unavailable (`previous_response_owner_unavailable` on a WebSocket, the bridge continuity-lost response on a bridge) without creating a new lease. A `reauth_required` owner whose token is not known to be expired MUST be evaluated like an active owner. After the final check, a pending upstream reconnect MUST transfer the unsent frame through the existing reconnect path. The sender MUST atomically confirm that it still owns an unexpired pending frame before binding its owner or sending it; it MUST NOT dispatch or settle again a frame the reader already finalized, and MUST release any lease acquired for that frame. A rejected frame MUST keep ownership of its cleanup until settlement completes, and cancellation MUST propagate without abandoning that cleanup.
+
+#### Scenario: Reused bridge owner reaches its limit
+
+- **GIVEN** an HTTP bridge is pinned to an account from an earlier turn
+- **AND** the account's policy becomes `reached` or `data_unavailable`
+- **WHEN** a new turn reuses the bridge with a retained or released stream lease
+- **THEN** the turn fails with `account_usage_limit_reached` before upstream dispatch
+- **AND** earlier turns settle normally and the bridge retires after they drain
+
+#### Scenario: Policy changes while a bridge turn waits for dispatch
+
+- **GIVEN** a bridge turn passed queue and response-create admission
+- **WHEN** its account becomes usage-limited during the serialized-dispatch wait or durable continuity preparation
+- **THEN** the turn fails with `account_usage_limit_reached` without being sent
+- **AND** its queue, waiter, and lease accounting are released
+
+#### Scenario: WebSocket policy read fails
+
+- **GIVEN** a proxy WebSocket has an admitted response in flight
+- **WHEN** the policy read for a new `response.create` fails or times out
+- **THEN** only the new frame fails with `account_usage_limit_authorization_failed` and is not sent
+- **AND** the admitted response completes on the same upstream
+
+#### Scenario: Pinned owner becomes unavailable
+
+- **GIVEN** a proxy WebSocket is pinned to an account that is then deleted, paused, deactivated, or `reauth_required` with a known-expired token
+- **WHEN** the client sends a new `response.create`
+- **THEN** it fails with `previous_response_owner_unavailable` before upstream dispatch
+- **AND** admitted work on the socket continues
+
+#### Scenario: Reauthentication warning keeps policy routing
+
+- **GIVEN** a pinned owner becomes `reauth_required` with a token that is not known to be expired
+- **WHEN** a new bridge turn or `response.create` is authorized
+- **THEN** an `available` policy permits the same owner and a `reached` policy blocks the turn
+
+#### Scenario: Cancellation interrupts rejected-frame cleanup
+
+- **WHEN** a final check rejects an admitted WebSocket frame and cancellation arrives while its account lease is being released
+- **THEN** nothing is sent upstream and the frame's lease, reservation, and gate are released
+- **AND** overlapping dispatched work keeps its own settlement
+
+### Requirement: Final selection authorization fails closed
+
+Final owner authorization MUST read committed policy, status, and standard telemetry in one database snapshot, independently of the selection cache. It MUST distinguish permission, a policy block, an unavailable owner, and an authorization failure, and it MUST NOT report an unavailable owner as policy-blocked. Peer replicas MUST keep the existing invalidation and TTL fallback; acknowledging a mutation MUST NOT be assumed to invalidate every replica synchronously.
+
+If selection inputs are invalidated during affinity persistence or recovery-probe commitment, selection MUST NOT return the account from that attempt or keep its provisional lease; it MUST retry against fresh inputs within a bounded budget, and a fresh evaluation that finds an owner or policy denial MUST return that error. If they are invalidated during process-seed persistence, selection MUST release its provisional admission and fail closed with `selection_state_changed` before upstream dispatch. If the budget runs out because inputs keep changing, sticky and unbound selection MUST fail closed with the retryable local 503 `selection_state_changed`, even when the owner check would allow the account. Every failed final authorization MUST release provisional leases, token pressure, and recovery probes, MUST NOT publish a new or changed sticky owner, and MUST keep already committed affinity and process-seed owners. A rejected probe admission MUST NOT consume the recovery quiet interval. Cancellation MUST propagate only after this cleanup finishes, including when cancellation repeats during cleanup.
+
+#### Scenario: Usage crosses a threshold while affinity is persisted
+
+- **GIVEN** an account was selected from an available observation
+- **WHEN** a committed observation crosses its threshold and invalidates selection inputs during affinity persistence
+- **THEN** that attempt's provisional lease and concurrency accounting are released
+- **AND** the retried evaluation returns `account_usage_limit_reached` without an account
+- **AND** the committed affinity is unchanged
+
+#### Scenario: Selection inputs keep changing through retry exhaustion
+
+- **WHEN** selection inputs change after every bounded selection attempt
+- **THEN** selection fails closed with `selection_state_changed` and publishes no new affinity
+- **AND** provisional leases and recovery probes are released
+
+#### Scenario: Owner disappears on the final attempt
+
+- **WHEN** the selected owner is deleted or becomes administratively unavailable during the final attempt
+- **THEN** selection returns no account or lease and publishes no new sticky owner
+- **AND** the error reports owner unavailability rather than a policy block
+
+#### Scenario: Policy changes while probe commitment waits
+
+- **GIVEN** an account has an enabled 20 percent maximum and a fresh 10 percent observation
+- **WHEN** the maximum becomes 10 percent and selection inputs are invalidated while recovery-probe commitment waits
+- **THEN** the account is not dispatched and its provisional admission is released
+- **AND** the rejected attempt does not consume the probe quiet interval
+
+#### Scenario: Policy changes during process-seed persistence
+
+- **WHEN** a required owner's policy becomes blocking and selection inputs are invalidated while the first process seed is persisted
+- **THEN** the request fails with `selection_state_changed` before upstream dispatch and its provisional admission is released
+- **AND** the committed process seed keeps its owner
+
+#### Scenario: Existing owner on a replica with cached selection inputs
+
+- **GIVEN** the replica's selection cache still holds a disabled policy
+- **AND** a blocking policy has committed in the shared database
+- **WHEN** the replica authorizes the next dispatch for an existing owner
+- **THEN** the authorization read denies the dispatch according to the committed policy
+
+### Requirement: Synthetic warmups respect account usage limits
+
+Every synthetic warmup surface MUST apply the standard usage-limit evaluator before dispatch, and warmup modes and manual force controls MUST NOT bypass it. Reset-confirmed and staggered limit-warmup planning MUST evaluate the refreshed standard observations before creating an attempt. The streaming limit-warmup sender MUST freshly load the account and its current standard observations and evaluate them again immediately before sending. A `reached` or `data_unavailable` result MUST fail the attempt with `account_usage_limit_reached`, and a failed final read MUST fail it with `account_usage_limit_authorization_failed`; neither MAY send the probe. Disabled and `available` policies MUST keep existing warmup behavior. Warmup authorization MUST NOT write the policy or status it read back during claim, request-log, or usage settlement, so a policy acknowledged after that read remains intact. Quota-planner warmup dispatch MUST reuse its resolved dashboard settings snapshot without another settings wait after final owner authorization.
+
+#### Scenario: Secondary usage reaches the limit before a reset-confirmed probe
+
+- **GIVEN** a primary-window reset creates a limit-warmup candidate
+- **AND** current secondary usage is at or above the account's enabled maximum
+- **WHEN** planning or final sender authorization evaluates the account
+- **THEN** no synthetic request is sent
+- **AND** an attempt created before the final check fails with `account_usage_limit_reached`
+
+#### Scenario: Operator edits the policy before warmup settlement
+
+- **GIVEN** a warmup authorized against a 20 percent maximum
+- **WHEN** the operator saves a 30 percent maximum before the warmup settles
+- **THEN** settlement keeps the 30 percent policy
+
+### Requirement: Unavailable telemetry is not a numeric analytics sample
+
+Historical usage calculations MUST drop unavailable measurement placeholders before window functions, deltas, averages, or trends use their values. A genuine zero-percent measurement with valid quota metadata MUST remain a measurement.
+
+#### Scenario: Placeholder between real measurements
+
+- **GIVEN** a window has measurements of 70 and 71 percent with an unavailable placeholder between them
+- **WHEN** demand is calculated
+- **THEN** the positive usage delta is one percentage point, not 71
+
+### Requirement: Missing short-window telemetry cannot authorize early recovery
+
+When an upstream rate-limit hold has a future deadline, a confirmed long-window reset MUST NOT clear the hold while the latest primary row is an unavailable placeholder and the plan's primary capacity is positive or unknown; known zero primary capacity MUST ignore that placeholder. The latest row of the reset window MUST be a real measurement, so a newer placeholder MUST NOT confirm availability. A real zero-percent measurement with valid quota metadata MUST remain available evidence.
+
+#### Scenario: Long-window reset with a missing short-window measurement
+
+- **GIVEN** a rate-limited paid account has a future deadline tied to its long window
+- **AND** the long window has a confirmed reset while the latest primary row is a placeholder
+- **WHEN** background recovery evaluates the account
+- **THEN** it keeps the hold until valid short-window evidence or the deadline permits recovery
+
+### Requirement: Dashboard shows usage-limit state and reserved quota
+
+Account summaries SHALL expose the saved percentages, the enabled flag, each window's effective threshold, and the evaluated state (`disabled`, `available`, `reached`, or `data_unavailable`). Account cards, lists, and summary counts SHALL show an otherwise active account in state `reached` as `Limit reached` and in state `data_unavailable` as `Usage unavailable`, SHALL show a non-active upstream status instead, and the account list status filter SHALL use the same displayed status. Quota bars SHALL show the reserved share as a hatched segment on the left, usable quota next, and consumed quota on the right, with an accessible label; the reserved share SHALL NOT exceed provider remaining. A percentage beside such a bar SHALL keep the provider-remaining number and take its severity color from usable quota. Usage donuts SHALL show reserved credits as one hatched slice, separate from usable and consumed credits.
+
+After an acknowledged policy mutation, the dashboard SHALL apply the acknowledged policy to every cached account list and SHALL show an enabled policy as `Usage unavailable` until a read returns the evaluated state. A read that started before the mutation, including one whose query has since become inactive, MUST NOT revert the acknowledged policy, and overlapping mutations MUST apply in order.
+
+#### Scenario: Reached policy is distinct from upstream exhaustion
+
+- **GIVEN** an active account has reached its enabled maximum
+- **WHEN** it is shown on an account card or list
+- **THEN** it displays `Limit reached`, not an upstream quota status
+
+#### Scenario: Upstream status takes precedence
+
+- **GIVEN** an account has reached its enabled maximum and its upstream status is quota exceeded
+- **WHEN** it is shown on an account card
+- **THEN** it displays `Quota exceeded`
+
+#### Scenario: Remaining quota with a reserve
+
+- **WHEN** usage is 54 percent and the effective threshold is 80 percent
+- **THEN** the view shows 46 percent provider remaining, 20 percent reserved, and 26 percent usable
+
+#### Scenario: Refetch fails after a policy change
+
+- **GIVEN** an operator enables or edits a policy and the API acknowledges it
+- **WHEN** the following account-list refetch fails
+- **THEN** the dashboard shows the acknowledged policy as `Usage unavailable`
+- **AND** it does not keep a stale off or `Active` state
+
+#### Scenario: Inactive read settles after a save
+
+- **GIVEN** an account read starts before a policy mutation and its query then becomes inactive
+- **WHEN** the mutation is acknowledged and the older read settles
+- **THEN** the cached policy still reflects the acknowledged mutation
+
+### Requirement: Reserve-oriented editing
+The editor SHALL ask how much quota to keep for direct use, converting reserve percentages to the existing maximum-used API contract. Zero reserve SHALL map to 100 percent maximum-used; the input's declared maximum MUST exclude 100 percent reserve because the API requires a positive maximum-used value. The editor SHALL show one row per reported 5-hour or weekly window, holding the reserve that applies to that window: its override, otherwise the default. It SHALL add one row for the default when window telemetry is unknown or no standard window is reported (labeled All windows, or Monthly for a monthly-only account), or when a monthly, nonstandard, or unidentified window is reported alongside a standard window (labeled Other windows). The editor MUST NOT offer a 5-hour or weekly row when that window is absent, and monthly usage MUST NOT use a weekly override.
+Each row SHALL show provider remaining and the quota Codex LB could still use with the unsaved reserve, and SHALL mark a window as reached before saving when its remaining quota is at or below the reserve. A disabled policy SHALL show the full remaining quota as usable.
+A blank row SHALL mean no reserve. On save, a standard row equal to the default it would inherit SHALL clear its override; any other value SHALL be stored as that window's override. When no default row is shown, the stored default MUST be retained. Hiding an inapplicable override MUST preserve its saved value when another row is edited. Saving with no reserve in every shown row SHALL remove the policy. Save and Cancel SHALL appear only while the draft differs from the saved policy, and Escape SHALL discard the draft; a saved policy with no reserve in any shown row SHALL instead offer removal without an edit. An edited reserve outside the range from 0 up to but excluding 100 percent SHALL show inline range feedback and SHALL prevent saving; validation SHALL apply only to edited rows so an untouched row keeps its exact saved value. The enable switch SHALL be visible in every state, SHALL be unavailable until a policy is saved, and SHALL apply immediately. Saving a new policy SHALL enable it. The editor SHALL label an enabled policy in state `reached` or `data_unavailable` with `Limit reached` or `Usage unavailable` and SHALL NOT show a separate active-state badge.
+Bars SHALL place reserved quota on the left, usable quota next, and consumed quota on the right. Stripes SHALL not exceed provider remaining.
+
+#### Scenario: Twenty percent reserve
+- **WHEN** the operator saves a 20 percent reserve and usage is 54 percent
+- **THEN** the maximum-used API value SHALL be 80
+- **AND** the bar SHALL show 20 percent striped on the left, 26 percent usable next, and 54 percent consumed on the right.
+
+#### Scenario: Unsaved reserve previews a blocked window
+- **GIVEN** an enabled policy and a 5-hour window with 35 percent remaining
+- **WHEN** the operator types a 40 percent 5-hour reserve without saving
+- **THEN** the 5-hour row SHALL show 0 percent usable and mark the window as reached.
+
+#### Scenario: Rows show effective reserves
+- **GIVEN** a default of 80, a 5-hour override of 70, and a weekly override of 90 on an account reporting 5-hour and weekly windows
+- **THEN** the editor SHALL show a 30 percent 5-hour reserve and a 10 percent weekly reserve and no default row
+- **WHEN** the operator changes the weekly reserve to 15 and saves
+- **THEN** the update SHALL set the 5-hour override to 70 and the weekly override to 85 without changing the default.
+
+#### Scenario: Window matching the default keeps inheriting
+- **GIVEN** a default of 80 and no overrides on an account reporting 5-hour and weekly windows
+- **WHEN** the operator changes only the 5-hour reserve to 30 and saves
+- **THEN** the update SHALL set the 5-hour override to 70 and clear the weekly override.
+
+#### Scenario: Clearing every row removes the policy
+- **WHEN** the operator clears every shown reserve of a saved policy and saves
+- **THEN** the policy SHALL be removed and disabled.
+
+#### Scenario: Policy left with only an unreported-window override
+- **GIVEN** an enabled policy whose only value is a 5-hour override on an account that reports only a weekly window
+- **THEN** the editor SHALL offer removal without an edit
+- **AND** removing it SHALL clear every value and disable the policy.
+
+#### Scenario: Reserve controls follow reported windows
+- **GIVEN** an account reports only a weekly standard window
+- **THEN** the editor SHALL offer only a weekly row, and saving it SHALL retain the stored default and any hidden 5-hour override.
+- **GIVEN** an account reports only a monthly standard window
+- **THEN** the editor SHALL offer a Monthly row backed by the default without 5-hour or weekly rows.
+- **WHEN** the operator saves, disables, or re-enables that policy
+- **THEN** the monthly effective limit SHALL retain the same default-policy semantics.
+
+#### Scenario: Nonstandard windows do not offer standard overrides
+- **WHEN** reported windows have durations other than 300 or 10080 minutes
+- **THEN** the editor SHALL offer only an All windows row for the default
+- **AND** a 10080-minute window in either reported slot SHALL offer a weekly row.
+
 ### Requirement: Invalid refresh tokens require account re-authentication
 
 The system MUST classify an upstream OAuth `invalid_refresh_token` refresh
@@ -921,6 +1334,26 @@ A permanent forced-refresh failure while serving a movable request MUST release 
 - **WHEN** an operator attempts to pause account A
 - **THEN** the request is rejected
 - **AND** account A remains `reauth_required`
+
+### Requirement: Revoked-token stream rejection retires refresh-warning accounts safely
+
+Checking repaired credentials after a `token_revoked` stream error MUST read account columns inside the open session. For unchanged `reauth_required` rows, the proxy MUST CAS-upgrade `deactivation_reason` to `token_revoked`, invalidate `_selection_inputs_cache` on win, fence local routing updates by per-account generation, and emit a routing bump even if an intervening state change suppresses the local mark.
+
+#### Scenario: Detached session row with refresh warning upgrades to token_revoked
+
+- **GIVEN** forced refresh set `reauth_required` with `refresh_token_invalidated` before a `401 token_revoked` stream error settled
+- **AND** the repository session detaches the ORM instance upon exit
+- **WHEN** `_clear_revoked_routing_block_if_repaired` evaluates the account with unchanged credentials
+- **THEN** it reads the row inside the open session without raising `DetachedInstanceError`
+- **AND** it CAS-upgrades `deactivation_reason` to `token_revoked`, marks the account routing-unavailable, and invalidates `_selection_inputs_cache`
+
+#### Scenario: Concurrent credential repair is not blocked by stale token_revoked settlement
+
+- **GIVEN** an account row is `reauth_required` with `refresh_token_invalidated` when `token_revoked` is handled
+- **AND** a concurrent re-authentication wins the CAS or rotates the stored credentials
+- **WHEN** `_clear_revoked_routing_block_if_repaired` finishes evaluating the row
+- **THEN** it does not mark the account routing-unavailable
+- **AND** an `active` row with rotated credentials clears any existing routing block
 
 ### Requirement: Overload rejections deprioritize the account for fresh selection
 
@@ -1231,3 +1664,181 @@ When upstream answers a stream dispatch for a selected account with HTTP 429 who
 - **THEN** the burst cooldown for account A is engaged immediately, before the replacement dispatch or backoff wait
 - **AND** the deferred transient penalty, written after settlement, does not extend the cooldown deadline
 
+### Requirement: Usage-policy rejection retains cleanup ownership through partial failures
+
+A rejected persistent-transport request MUST release its provisional admission and gate even when API-key reservation settlement fails. Failed settlement MUST retain an owner for a bounded-count cleanup retry. Websocket scope cleanup MUST keep its existing bounded wait even when rejection settlement stalls. Cancellation during bridge rejection MUST complete request cleanup, idle stream release, and required session retirement before propagating. Reader-owned requests and client error fields MUST retain their existing semantics.
+
+#### Scenario: Websocket settlement fails once during rejection
+
+- **WHEN** reservation release fails once after final usage-policy authorization rejects a websocket request
+- **THEN** admission and gate ownership are released and reservation settlement remains eligible for cleanup retry
+
+#### Scenario: Rejection settlement stalls during scope cancellation
+
+- **WHEN** a rejected websocket request's initial settlement or cleanup retry stalls and the websocket scope is cancelled
+- **THEN** unrelated pending-request and connection-lease cleanup proceeds after the existing bounded wait while the registered rejection task retains settlement ownership
+
+#### Scenario: Anchored bridge rejection is cancelled during lease release
+
+- **WHEN** an anchored continuation is rejected and cancellation arrives during create-lease release
+- **THEN** stream ownership is released and required session retirement completes before cancellation propagates
+
+### Requirement: Reserve presentation follows effective quota windows
+
+Account summaries and reserve editors MUST expose the quota windows selected by policy evaluation, including fresh weekly-primary telemetry superseding older monthly telemetry. Dashboard primary quota constrained by a weekly reserve MUST classify the reserve-caused reduction as reserved, while provider-consumed quota remains consumed.
+
+#### Scenario: Weekly usage supersedes old monthly telemetry
+
+- **WHEN** fresh weekly-primary telemetry supersedes an old monthly row and reaches the weekly policy limit
+- **THEN** the summary and editor expose the weekly usage and effective weekly threshold responsible for the block
+
+#### Scenario: Weekly reserve constrains unused primary quota
+
+- **WHEN** an unused Plus account has primary capacity 225, weekly capacity 7560, and a weekly maximum of 1 percent
+- **THEN** the primary donut shows 75.6 usable credits, 149.4 reserved credits, and zero consumed credits
+
+### Requirement: Sticky owner admission and retry metadata
+
+Sticky selection MUST preserve upstream exhaustion reset metadata for a hard owner. A soft selection that allows cap spillover MUST exclude a capped account whose local cooldown expires between cap evaluation and the draw. A rejected recovery probe MUST release provisional admission and restore its still-current provisional affinity even if the caller is cancelled.
+
+#### Scenario: Hard owner is exhausted by the provider
+
+- **WHEN** hard-owner selection returns upstream exhaustion with a reset
+- **THEN** the selection result preserves that reset
+
+#### Scenario: A rejected recovery probe is cancelled during cleanup
+
+- **WHEN** a recovery probe wrote provisional affinity but cannot commit its reservation
+- **AND** the request is cancelled while releasing the lease
+- **THEN** the lease and reservation are released and any still-current provisional affinity is restored
+
+#### Scenario: Another request writes affinity to the same account
+
+- **WHEN** an independent request writes a binding to the same account before a cancelled probe writes or after its provisional write
+- **THEN** probe cleanup keeps the independent binding
+
+#### Scenario: A capped soft owner becomes routable
+
+- **WHEN** a capped soft owner's cooldown expires during selection
+- **AND** cap spillover is permitted and an uncapped sibling can serve the request
+- **THEN** the capped owner is excluded from the draw
+
+### Requirement: Pinned WebSocket denial and expired-frame ownership
+
+When required-owner selection returns a local usage-limit denial, the WebSocket MUST forward the denial for that owner without selecting a sibling. The WebSocket MUST publish finalization ownership for an expired pending frame before cancellation can strand the removed frame.
+
+#### Scenario: Pinned WebSocket owner reaches its reserve
+
+- **WHEN** a previous-response WebSocket request requires an owner whose reserve blocks admission
+- **THEN** it receives the local usage-limit denial and no sibling receives the request
+
+#### Scenario: Cancellation during expired-frame handoff
+
+- **WHEN** the WebSocket removes an expired pending frame
+- **AND** the caller is cancelled as ownership transfers
+- **THEN** a registered finalization task remains responsible for its settlement
+
+### Requirement: Capped historical usage samples
+
+Capped historical usage reads MUST exclude no-data placeholders before applying the row cap.
+
+#### Scenario: Newest history row has no measurement
+
+- **GIVEN** a placeholder is newer than a measured row in the same window
+- **WHEN** the history read permits only one row
+- **THEN** it returns the measured row
+
+### Requirement: Provisional probe affinity compare and set
+
+A provisional probe affinity write MUST preserve a binding committed after its owner lookup. Probe cleanup MUST restore affinity only after the probe has confirmed its own write. Cleanup MUST propagate request cancellation even when affinity rollback fails.
+
+#### Scenario: Another request rebinds affinity before the probe writes
+
+- **GIVEN** a recovery probe has observed the current affinity
+- **WHEN** another request changes that binding before the probe writes
+- **THEN** the probe preserves the newer binding and retries selection
+
+#### Scenario: Same-account affinity refresh shares a clock tick
+
+- **WHEN** a normal affinity refresh writes the same owner during the same clock tick as its previous write
+- **THEN** a probe using the earlier observation cannot overwrite it
+
+#### Scenario: A competing binding wins while a probe write is cancelled
+
+- **WHEN** cancellation interrupts the probe's wait for its provisional write
+- **AND** a different request won the write for that key
+- **THEN** cleanup releases the probe's admission and leaves the winning binding in place
+
+#### Scenario: Affinity rollback fails during cancellation
+
+- **WHEN** a cancelled recovery probe releases its lease and reservation
+- **AND** restoring its provisional affinity fails
+- **THEN** the original cancellation propagates and the rollback error is logged
+
+### Requirement: Sticky grace and seed initialization respect admission
+
+A capped soft owner MUST NOT win a rate-limit grace draw when the request permits cap spillover. A first thread that can use an eligible healthy account MUST defer discretionary recovery-probe admission until its process seed is initialized. The thread binding and seed MUST use the existing atomic write.
+
+#### Scenario: Capped soft owner is inside its grace window
+
+- **GIVEN** the soft owner is at its lease cap and its rate limit resets within the grace window
+- **AND** the request permits cap spillover and an eligible sibling has capacity
+- **WHEN** the proxy selects an account
+- **THEN** the eligible sibling can serve the request and the soft affinity is retained
+
+#### Scenario: The first thread encounters a due recovery probe
+
+- **GIVEN** the process seed is absent and a healthy eligible account is available
+- **WHEN** a first thread would require a recovery-probe reservation
+- **THEN** selection defers the probe and persists the admitted thread and process seed together
+
+### Requirement: Direct WebSocket dispatch respects account availability
+
+Before forwarding each new response.create frame on a direct WebSocket, the service MUST check the cluster-coherent routing-unavailable state after admission and capacity waits. If its socket account is unavailable, it MUST reject that unsent request, release its API-key and response-create reservations, and record the failure. It MUST NOT dispatch it upstream, select another account, discard its context anchors, close the shared socket, or interrupt already dispatched responses. A request whose client supplied previous_response_id MUST receive previous_response_owner_unavailable; other requests MUST receive preferred_account_unavailable. The rejection log MUST survive account deletion and MUST NOT reference an account that did not accept the frame. The check MUST NOT add a per-frame database read. After reactivation, a valid continuation MUST be able to reuse the same open upstream and unchanged previous_response_id without full history retransmission.
+
+#### Scenario: Pause blocks the next continuation
+- **GIVEN** a direct WebSocket has completed a response on account A
+- **AND** A is subsequently paused
+- **WHEN** the client submits a delta referring to that response
+- **THEN** only the new request fails with previous_response_owner_unavailable
+- **AND** the frame is not sent upstream and account A's socket and anchors remain intact
+
+#### Scenario: Reactivation resumes without replay
+- **GIVEN** a continuation was rejected because account A was paused
+- **WHEN** A is reactivated and the client resubmits that continuation on the same socket
+- **THEN** the original upstream receives its unchanged parent and delta only
+- **AND** no alternate account is selected
+
+#### Scenario: Pause during admission
+- **GIVEN** a new response-create waits for capacity on an open socket
+- **WHEN** its account becomes unavailable before dispatch
+- **THEN** the request is rejected and all of its reservations are released
+
+#### Scenario: Existing response drains while new work is rejected
+- **GIVEN** account A already has a response streaming on the socket
+- **WHEN** A is paused and another response-create arrives
+- **THEN** only the unsent request is rejected and the existing response can complete
+
+#### Scenario: Fresh frames are also blocked
+- **GIVEN** an open socket belongs to unavailable account A
+- **WHEN** a response-create without previous_response_id arrives
+- **THEN** it fails with preferred_account_unavailable without dispatch or account switching
+
+### Requirement: New direct WebSockets can use newly imported accounts
+
+On a new socket's first response-create, a missing account in the routing
+snapshot MAY trigger a bounded committed-status read after admission. The
+observation MUST preserve newer pause and removal decisions. A missing or
+unavailable row MUST fail closed. Later frames MUST use the routing cache.
+
+#### Scenario: A fresh import is missing from a stale routing snapshot
+
+- **GIVEN** the socket selected a newly imported account absent from the routing snapshot
+- **WHEN** its first response-create reaches dispatch and the committed row is routable
+- **THEN** the first frame can dispatch and subsequent frames use the cache
+
+#### Scenario: The selected account becomes unavailable before its first send
+
+- **GIVEN** a new socket selected an account absent from the routing snapshot
+- **WHEN** committed status or a newer cache mark indicates unavailability before dispatch
+- **THEN** the unsent request is rejected without sending a frame

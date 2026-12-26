@@ -1,6 +1,7 @@
 import { HttpResponse, http } from "msw";
 import { z } from "zod";
 
+import { AccountUsageLimitUpdateRequestSchema } from "@/features/accounts/schemas";
 import type { InviteDescription } from "@/features/auth/schemas";
 import type { DashboardRole, DashboardUser } from "@/features/access/api";
 import type { AuditEntry, AuthProvider, RoleMapping, ScimToken } from "@/features/organisation/api";
@@ -49,8 +50,8 @@ import {
   createQuotaPlannerWarmupActionResponse,
   createRequestLogFilterOptions,
   createTelemetryConsent,
-  createTelemetrySnapshotEnvelope,
   createModelContextWindowOverrides,
+  createTelemetryPreview,
   createUpstreamProxyAdmin,
   createRequestLogsResponse,
   createScimToken,
@@ -234,6 +235,7 @@ const SettingsPayloadSchema = z.looseObject({
       "single_account",
     ])
     .optional(),
+  subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional(),
   relativeAvailabilityPower: z.number().positive().optional(),
   relativeAvailabilityTopK: z.number().int().min(1).max(20).optional(),
   singleAccountId: z.string().nullable().optional(),
@@ -264,6 +266,8 @@ const ModelSourceCreatePayloadSchema = z.looseObject({
   supportsResponses: z.boolean().optional(),
   supportsAudioTranscriptions: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsDecisions: z.boolean().optional(),
+  supportsSystemone: z.boolean().optional(),
   models: z
     .array(
       z.looseObject({
@@ -282,6 +286,8 @@ const ModelSourceCreatePayloadSchema = z.looseObject({
 const ModelSourceUpdatePayloadSchema = z.looseObject({
   isEnabled: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsDecisions: z.boolean().optional(),
+  supportsSystemone: z.boolean().optional(),
 });
 
 const QuotaPlannerSettingsPayloadSchema = z.looseObject({
@@ -318,7 +324,7 @@ const AutomationCreatePayloadSchema = z.object({
 	includePausedAccounts: z.boolean().optional(),
 	schedule: AutomationSchedulePayloadSchema,
 	model: z.string().min(1),
-	reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
+	reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).nullable().optional(),
 	prompt: z.string().optional(),
 	accountIds: z.array(z.string().min(1)),
 });
@@ -330,7 +336,7 @@ const AutomationUpdatePayloadSchema = z
 		includePausedAccounts: z.boolean().optional(),
 		schedule: AutomationSchedulePayloadSchema.optional(),
 		model: z.string().min(1).optional(),
-		reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
+		reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).nullable().optional(),
 		prompt: z.string().min(1).optional(),
 		accountIds: z.array(z.string().min(1)).optional(),
 	})
@@ -416,7 +422,7 @@ type MockState = {
       days: Array<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun">;
     };
     model: string;
-    reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
     prompt: string;
     accountIds: string[];
     nextRunAt: string | null;
@@ -424,7 +430,7 @@ type MockState = {
       id: string;
       jobId: string;
       model: string | null;
-      reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+      reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
       trigger: "scheduled" | "manual";
       status: "running" | "success" | "failed" | "partial";
       scheduledFor: string;
@@ -450,6 +456,7 @@ type MockState = {
         | "xhigh"
         | "max"
         | "ultra"
+        | "persistent"
         | null;
       trigger: "scheduled" | "manual";
       status: "running" | "success" | "failed" | "partial";
@@ -479,9 +486,9 @@ type MockState = {
   }>;
 };
 
-function createInitialState(): MockState {
+function createInitialState(accounts: AccountSummary[] = createDefaultAccounts()): MockState {
   return {
-    accounts: createDefaultAccounts(),
+    accounts,
     requestLogs: createDefaultRequestLogs(),
     conversations: createDefaultConversations(),
     conversationDetails: [
@@ -526,8 +533,8 @@ function createInitialState(): MockState {
 
 let state: MockState = createInitialState();
 
-export function resetMockState(): void {
-  state = createInitialState();
+export function resetMockState(accounts?: AccountSummary[]): void {
+  state = createInitialState(accounts);
 }
 
 function parseDateValue(value: string | null): number | null {
@@ -698,6 +705,21 @@ function findAccount(accountId: string): AccountSummary | undefined {
   return state.accounts.find((account) => account.accountId === accountId);
 }
 
+function effectiveMockUsageLimit(account: AccountSummary, windowMinutes: number | null | undefined): number | null {
+  if (!account.usageLimitEnabled) return null;
+  if (windowMinutes === 300) return account.usageLimit5HPercent ?? account.usageLimitPercent ?? null;
+  if (windowMinutes === 10_080) return account.usageLimitWeeklyPercent ?? account.usageLimitPercent ?? null;
+  return account.usageLimitPercent ?? null;
+}
+
+// The real evaluation lives in the backend; the mock only keeps reads consistent with the saved policy.
+function refreshMockUsageLimitSnapshot(account: AccountSummary): void {
+  account.effectiveLimitPrimary = effectiveMockUsageLimit(account, account.windowMinutesPrimary);
+  account.effectiveLimitSecondary = effectiveMockUsageLimit(account, account.windowMinutesSecondary);
+  account.effectiveLimitMonthly = effectiveMockUsageLimit(account, account.windowMinutesMonthly);
+  account.usageLimitState = account.usageLimitEnabled ? "available" : "disabled";
+}
+
 function findApiKey(keyId: string): ApiKey | undefined {
   return state.apiKeys.find((item) => item.id === keyId);
 }
@@ -811,7 +833,7 @@ function listAutomationRunsWithContext() {
 		(MockState["automationRuns"][string][number] & {
 			jobName: string | null;
 			model: string | null;
-			reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+			reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
 			effectiveStatus: "running" | "success" | "failed" | "partial";
 			totalAccounts: number;
 			completedAccounts: number;
@@ -927,6 +949,10 @@ export const handlers = [
 
   http.get("/api/dashboard/projections", () => {
     return HttpResponse.json(createDashboardProjections());
+  }),
+
+  http.get("/api/dashboard/request-activity", () => {
+    return HttpResponse.json({ days: [] });
   }),
 
   http.get("/api/request-logs", ({ request }) => {
@@ -1136,6 +1162,57 @@ export const handlers = [
     },
   ),
 
+  http.put(
+    "/api/accounts/:accountId/usage-limit",
+    async ({ params, request }) => {
+      const accountId = String(params.accountId);
+      const account = findAccount(accountId);
+      if (!account) {
+        return HttpResponse.json(
+          {
+            error: { code: "account_not_found", message: "Account not found" },
+          },
+          { status: 404 },
+        );
+      }
+      const payload = await parseJsonBody(request, AccountUsageLimitUpdateRequestSchema);
+      const percentages = payload && [
+        payload.percent === undefined ? account.usageLimitPercent : payload.percent,
+        payload.percent5H === undefined ? account.usageLimit5HPercent : payload.percent5H,
+        payload.percentWeekly === undefined ? account.usageLimitWeeklyPercent : payload.percentWeekly,
+      ];
+      if (!payload || (payload.enabled && !percentages?.some((value) => value != null))) {
+        return HttpResponse.json(
+          {
+            error: {
+              code: "validation_error",
+              message: "Invalid account usage limit payload",
+            },
+          },
+          { status: 422 },
+        );
+      }
+      account.usageLimitEnabled = payload.enabled;
+      if (payload.percent !== undefined) {
+        account.usageLimitPercent = payload.percent;
+      }
+      if (payload.percent5H !== undefined) {
+        account.usageLimit5HPercent = payload.percent5H;
+      }
+      if (payload.percentWeekly !== undefined) {
+        account.usageLimitWeeklyPercent = payload.percentWeekly;
+      }
+      refreshMockUsageLimitSnapshot(account);
+      return HttpResponse.json({
+        accountId,
+        enabled: account.usageLimitEnabled,
+        percent: account.usageLimitPercent ?? null,
+        percent5H: account.usageLimit5HPercent ?? null,
+        percentWeekly: account.usageLimitWeeklyPercent ?? null,
+      });
+    },
+  ),
+
   http.patch("/api/accounts/:accountId", async ({ params, request }) => {
     const accountId = String(params.accountId);
     const account = findAccount(accountId);
@@ -1338,12 +1415,12 @@ export const handlers = [
   }),
 
   http.get("/api/settings/telemetry", ({ request }) => {
-    // include_preview=true is the on-demand path: the envelope is attached
-    // regardless of consent state.
+    // include_preview=true is the on-demand path: both preview bodies are
+    // attached regardless of consent state.
     if (new URL(request.url).searchParams.get("include_preview") === "true") {
       return HttpResponse.json({
         ...state.telemetryConsent,
-        preview: createTelemetrySnapshotEnvelope(),
+        preview: createTelemetryPreview(),
       });
     }
     return HttpResponse.json(state.telemetryConsent);
@@ -1358,6 +1435,19 @@ export const handlers = [
       state: payload.enabled ? "enabled" : "disabled",
       source: "persisted",
       active: payload.enabled,
+      preview: null,
+    });
+    return HttpResponse.json(state.telemetryConsent);
+  }),
+
+  http.post("/api/settings/telemetry/notice-ack", async ({ request }) => {
+    const payload = await parseJsonBody(request, z.object({ notice_version: z.number().int() }));
+    if (!payload) {
+      return HttpResponse.json(state.telemetryConsent);
+    }
+    state.telemetryConsent = createTelemetryConsent({
+      ...state.telemetryConsent,
+      notice_version: Math.min(payload.notice_version, state.telemetryConsent.notice_version),
       preview: null,
     });
     return HttpResponse.json(state.telemetryConsent);
@@ -1424,6 +1514,170 @@ export const handlers = [
       statusCode: 200,
       elapsedMs: 24,
       error: null,
+    });
+  }),
+
+  http.get("/api/settings/upstream-proxy/nordvpn/detection", () =>
+    HttpResponse.json({
+      credentialsSource: "saved",
+      proxyScheme: "https",
+      proxyPort: 89,
+    }),
+  ),
+
+  http.get("/api/settings/upstream-proxy/nordvpn/catalog", () =>
+    HttpResponse.json({
+      countries: [
+        {
+          code: "NL",
+          name: "Netherlands",
+          serverCount: 1,
+          servers: [
+            {
+              id: "201",
+              name: "NL 201",
+              server: "nl201",
+              hostname: "nl201.nordvpn.com",
+              proxyHost: "nl201.proxy.nordvpn.com",
+              countryCode: "NL",
+              country: "Netherlands",
+              city: "Amsterdam",
+              load: 7,
+            },
+          ],
+        },
+        {
+          code: "US",
+          name: "United States",
+          serverCount: 2,
+          servers: [
+            {
+              id: "102",
+              name: "US 102",
+              server: "us102",
+              hostname: "us102.nordvpn.com",
+              proxyHost: "us102.proxy.nordvpn.com",
+              countryCode: "US",
+              country: "United States",
+              city: "New York",
+              load: 12,
+            },
+            {
+              id: "101",
+              name: "US 101",
+              server: "us101",
+              hostname: "us101.nordvpn.com",
+              proxyHost: "us101.proxy.nordvpn.com",
+              countryCode: "US",
+              country: "United States",
+              city: "New York",
+              load: 30,
+            },
+          ],
+        },
+      ],
+      totalServers: 3,
+    }),
+  ),
+
+  http.post("/api/settings/upstream-proxy/nordvpn/test", async ({ request }) => {
+    const payload = await parseJsonBody(
+      request,
+      z.looseObject({
+        username: z.string().nullable().optional(),
+        password: z.string().nullable().optional(),
+        proxyHost: z.string().nullable().optional(),
+      }),
+    );
+    if (!payload) {
+      return HttpResponse.json(
+        { error: { code: "nordvpn_credentials_required", message: "Credentials required" } },
+        { status: 400 },
+      );
+    }
+    const host = payload.proxyHost ?? "nl201.proxy.nordvpn.com";
+    return HttpResponse.json({
+      server: host.replace(/\.proxy\.nordvpn\.com$/, ""),
+      ip: "203.0.113.10",
+      elapsedMs: 24,
+    });
+  }),
+
+  http.post("/api/settings/upstream-proxy/nordvpn/import", async ({ request }) => {
+    const payload = await parseJsonBody(
+      request,
+      z.looseObject({
+        username: z.string().nullable().optional(),
+        password: z.string().nullable().optional(),
+        servers: z
+          .array(
+            z.looseObject({
+              proxyHost: z.string(),
+              countryCode: z.string().nullable().optional(),
+              city: z.string().nullable().optional(),
+            }),
+          )
+          .min(1),
+        poolName: z.string().nullable().optional(),
+      }),
+    );
+    if (!payload) {
+      return HttpResponse.json(
+        { error: { code: "nordvpn_credentials_required", message: "Credentials required" } },
+        { status: 400 },
+      );
+    }
+    const existingTransports = new Set(
+      state.upstreamProxyAdmin.endpoints.map(
+        (endpoint) => `${endpoint.scheme.toLowerCase()}|${endpoint.host.toLowerCase()}|${endpoint.port}`,
+      ),
+    );
+    const imported: UpstreamProxyAdmin["endpoints"] = [];
+    let skippedCount = 0;
+    for (const server of payload.servers) {
+      const host = server.proxyHost.toLowerCase();
+      const transport = `https|${host}|89`;
+      if (existingTransports.has(transport)) {
+        skippedCount += 1;
+        continue;
+      }
+      existingTransports.add(transport);
+      const endpoint = {
+        id: `ep_nordvpn_${state.upstreamProxyAdmin.endpoints.length + imported.length + 1}`,
+        name: `NordVPN ${host.replace(/\.proxy\.nordvpn\.com$/, "")}`,
+        scheme: "https" as const,
+        host,
+        port: 89,
+        username: payload.username ?? "saved-user",
+        isActive: true,
+        plaintextCredentials: false,
+      };
+      imported.push(endpoint);
+    }
+    let poolId: string | null = null;
+    if (payload.poolName && imported.length > 0) {
+      poolId = `pool_nordvpn_${state.upstreamProxyAdmin.pools.length + 1}`;
+      state.upstreamProxyAdmin = {
+        ...state.upstreamProxyAdmin,
+        pools: [
+          ...state.upstreamProxyAdmin.pools,
+          {
+            id: poolId,
+            name: payload.poolName,
+            isActive: true,
+            endpointIds: imported.map((endpoint) => endpoint.id),
+          },
+        ],
+      };
+    }
+    state.upstreamProxyAdmin = {
+      ...state.upstreamProxyAdmin,
+      endpoints: [...state.upstreamProxyAdmin.endpoints, ...imported],
+    };
+    return HttpResponse.json({
+      imported,
+      skippedCount,
+      poolId,
     });
   }),
 
@@ -2778,6 +3032,8 @@ export const handlers = [
       supportsResponses: payload?.supportsResponses ?? false,
       supportsAudioTranscriptions: payload?.supportsAudioTranscriptions ?? false,
       supportsEmbeddings: payload?.supportsEmbeddings ?? false,
+      supportsDecisions: payload?.supportsDecisions ?? false,
+      supportsSystemone: payload?.supportsSystemone ?? false,
       models: (payload?.models ?? [{ model: `model-${sequence}` }]).map(
         (model, index) => ({
           id: index + 1,
@@ -2819,6 +3075,12 @@ export const handlers = [
       ...(payload?.isEnabled !== undefined ? { isEnabled: payload.isEnabled } : {}),
       ...(payload?.supportsEmbeddings !== undefined
         ? { supportsEmbeddings: payload.supportsEmbeddings }
+        : {}),
+      ...(payload?.supportsDecisions !== undefined
+        ? { supportsDecisions: payload.supportsDecisions }
+        : {}),
+      ...(payload?.supportsSystemone !== undefined
+        ? { supportsSystemone: payload.supportsSystemone }
         : {}),
       updatedAt: new Date().toISOString(),
     });

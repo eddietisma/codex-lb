@@ -4,11 +4,14 @@ import { getDateDisplayFormat, type DateDisplayFormat } from "@/hooks/use-date-f
 import i18n from "@/i18n";
 
 function t(key: string, options?: Record<string, unknown>): string {
-  return i18n.t(key, options);
+  return options ? i18n.t(key, options) : i18n.t(key);
 }
 
 function getIntlLocale(): string {
   const language = (i18n.resolvedLanguage ?? i18n.language ?? "en").toLowerCase();
+  if (language.startsWith("ja")) {
+    return "ja-JP";
+  }
   if (language.startsWith("ko")) {
     return "ko-KR";
   }
@@ -125,13 +128,6 @@ export function formatSlug(value: string): string {
   const words = value.split("_");
   words[0] = words[0].charAt(0).toUpperCase() + words[0].slice(1);
   return words.join(" ");
-}
-
-export function formatPlanType(value: string): string {
-  if (value === "pro") return "Pro 200";
-  if (value === "prolite") return "Business Premium";
-  if (value === "promax") return "Pro 500";
-  return formatSlug(value);
 }
 
 export function toNumber(value: unknown): number | null {

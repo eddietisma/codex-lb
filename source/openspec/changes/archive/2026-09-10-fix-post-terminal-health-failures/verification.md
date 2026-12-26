@@ -1,15 +1,11 @@
-# Local verification
+# Verification
 
-Adapted from Soju06/codex-lb PR #2319 at
-`26cfb9e8b18b3391a78c46877fe7e6be85f25aed` by Yannic Charlon.
+Base: `0f6a31c56ac30804ca1c0fac27ca02c6f59bf2b0`.
 
-On 2026-10-24, all four stream-handler cases failed before implementation with
-an escaped health-write exception or duplicate terminal. The public ASGI
-`/v1/responses` regression also reproduced two terminals instead of one.
-After the fix the public route passes, and all 75 selected stream health,
-settlement, terminal, and owner-rewrite tests pass.
+All three tasks are complete. The four stream-handler cases fail on the base and pass with the fix. The real ASGI `/v1/responses` regression fails with two terminal events on the base and passes with one terminal event on the candidate.
 
-The adaptation preserves the local #2665 upstream HTTP status evidence. Only
-ordinary exceptions in six post-terminal health writes are contained. Existing
-settlement order and cancellation behavior remain in place. Focused lint,
-formatting, typing, and strict specifications are checked before commit.
+The related stream health, settlement, terminal, and owner-rewrite selection passes all 72 tests. `make lint typecheck` passes, including proxy architecture, cancellation safety, timing, settings-tier checks, Ruff, and ty. The added integration test passes separately. Strict OpenSpec validation passes all 65 main specs and this change.
+
+The implementation matches both requirement scenarios. The helper catches only ordinary health-write exceptions; all existing settlement gates and cancellation propagation remain in place. Independent review of the retry and stream-handler test diff found no actionable defects. Pre-terminal admission and whole-body continuation logic are unchanged.
+
+No critical findings or warnings remain for the implementation. Hosted CI, upstream review, merge, and deployment are separate follow-up states.
