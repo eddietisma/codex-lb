@@ -3017,6 +3017,8 @@ class _WebSocketMixin:
                         and request_state is not None
                         and account is not None
                     ):
+                        if request_state.request_text is not None:
+                            text_data = request_state.request_text
                         text_data = _websocket_text_with_account_installation_id(text_data, account)
                         if request_state.fresh_upstream_request_text is not None:
                             fresh_upstream_request_text = _websocket_text_with_account_installation_id(
@@ -4702,6 +4704,24 @@ class _WebSocketMixin:
             account = selection.account
             if account is not None:
                 break
+            if (
+                selection.error_code in {None, USAGE_LIMIT_REACHED}
+                and require_preferred_account
+                and request_state.previous_response_id is not None
+                and request_state.proxy_injected_previous_response_id
+                and request_state.response_id is None
+                and request_state.response_event_count == 0
+                and request_state.last_downstream_sequence_number is None
+                and not request_state.downstream_visible
+                and not request_state.file_required_preferred_account
+                and request_state.affinity_policy.codex_session_source != "turn_state"
+                and _prepare_websocket_request_state_for_account_switch(request_state) is not None
+            ):
+                preferred_account_id = request_state.preferred_account_id
+                require_preferred_account = False
+                request_state.affinity_policy = replace(request_state.affinity_policy, reallocate_sticky=True)
+                effective_affinity_policy = replace(effective_affinity_policy, reallocate_sticky=True)
+                continue
             if selection.error_code == USAGE_LIMIT_REACHED:
                 break
 
