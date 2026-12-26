@@ -1547,6 +1547,7 @@ class _HTTPBridgeRequestSubmitMixin:
         enforce_openai_sdk_contract: bool = True,
         upstream_payload_base: JsonObject | None = None,
         response_create_max_bytes: int | None = None,
+        preserve_inline_images: bool = False,
     ) -> tuple[_WebSocketRequestState, str]:
         deduped_replayed_input_count: int | None = None
         deduped_replayed_input_fingerprint: str | None = None
@@ -1688,7 +1689,7 @@ class _HTTPBridgeRequestSubmitMixin:
         # slimming recovery exactly as before.
         if response_create_max_bytes is None:
             max_bytes = _upstream_response_create_max_bytes()
-            if payload_size > max_bytes:
+            if payload_size > max_bytes and not (preserve_inline_images and "data:image/" in text_data):
                 slimmed_payload, slim_summary = _slim_response_create_payload_for_upstream(
                     upstream_payload,
                     max_bytes=max_bytes,

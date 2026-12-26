@@ -1314,6 +1314,7 @@ class _WebSocketRequestState:
     denied_proxy_injected_anchor_fence_was_already_denied: bool = False
     expose_stale_previous_response_classifier: bool = False
     fresh_upstream_request_text: str | None = None
+    fresh_upstream_request_size_error: OpenAIErrorEnvelope | None = None
     # Exact JSON frame most recently dispatched upstream for this request; used
     # by invalid_encrypted_content rejection tracking so retained full-history
     # bodies (e.g. ``fresh_upstream_request_text``) are never blacklisted when

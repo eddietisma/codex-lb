@@ -43,6 +43,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
     _as_image_fetch_session,
     _inline_content_images,
     _inline_input_image_urls,
+    _is_native_codex_request,
     _payload_has_responses_lite_websocket_marker,
     _payload_uses_responses_lite,
     _ws_transport_payload_budget_bytes,
@@ -3795,6 +3796,7 @@ class _WebSocketMixin:
         )
         if client_metadata is not None or "client_metadata" in normalized_payload:
             responses_payload = responses_payload.model_copy(update={"client_metadata": client_metadata})
+        preserve_inline_images = codex_session_affinity and _is_native_codex_request(headers)
         previous_response_trimmed_input_count: int | None = None
         previous_response_trimmed_input_fingerprint: str | None = None
         client_full_resend_payload: ResponsesRequest | None = None
@@ -3985,6 +3987,7 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
                 headers=headers,
                 session_id=session_id,
+                preserve_inline_images=preserve_inline_images,
             )
         except ProxyResponseError:
             await proxy._release_websocket_reservation(reservation)
@@ -4027,6 +4030,7 @@ class _WebSocketMixin:
                     client_metadata=client_metadata,
                     request_state=request_state,
                     transport=_REQUEST_TRANSPORT_WEBSOCKET,
+                    preserve_inline_images=preserve_inline_images,
                 )
                 original_full_resend_input = (
                     original_full_resend_payload.get("input")
@@ -4085,6 +4089,7 @@ class _WebSocketMixin:
                 client_metadata=full_resend_client_metadata,
                 request_state=request_state,
                 transport=_REQUEST_TRANSPORT_WEBSOCKET,
+                preserve_inline_images=preserve_inline_images,
             )
             request_state.fresh_upstream_request_is_retry_safe = request_state.fresh_upstream_request_text is not None
             request_state.fresh_upstream_request_preserves_client_history = (
