@@ -165,7 +165,7 @@ def test_websocket_redirects_reach_upstream_frame(
             return account, upstream
 
     monkeypatch.setattr(proxy_service.ProxyService, "_connect_proxy_websocket", connect)
-    with TestClient(app_instance) as client:
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
         auth = _make_auth_json(raw_account_id, email)
         imported = client.post(
             "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}

@@ -8,6 +8,7 @@ from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import RequestLog
 from app.db.session import SessionLocal
 from tests.integration.test_dashboard_overview import _make_account
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -82,6 +83,7 @@ async def test_overview_throughput_weights_rates_by_full_request_duration_model_
             ]
         )
         await session.commit()
+    await prepare_read_snapshot("/api/dashboard/overview?timeframe=1d")
     response = await async_client.get("/api/dashboard/overview?timeframe=1d")
     assert response.status_code == 200
     bucket = (
@@ -162,6 +164,7 @@ async def test_overview_throughput_does_not_multiply_parallel_chat_speeds(async_
                 )
             )
         await session.commit()
+    await prepare_read_snapshot("/api/dashboard/overview?timeframe=1d")
     response = await async_client.get("/api/dashboard/overview?timeframe=1d")
     assert response.status_code == 200
     rows = response.json()["throughput"]
@@ -195,6 +198,7 @@ async def test_overview_throughput_includes_reasoning_without_first_token_timing
                 )
             )
         await session.commit()
+    await prepare_read_snapshot("/api/dashboard/overview?timeframe=1d")
     response = await async_client.get("/api/dashboard/overview?timeframe=1d")
     assert response.status_code == 200
     rows = response.json()["throughput"]
@@ -237,6 +241,7 @@ async def test_overview_throughput_respects_timeframe_and_recorded_plan(async_cl
             ]
         )
         await session.commit()
+    await prepare_read_snapshot("/api/dashboard/overview?timeframe=1d")
     daily = (await async_client.get("/api/dashboard/overview?timeframe=1d")).json()["throughput"]
     weekly = (await async_client.get("/api/dashboard/overview?timeframe=7d")).json()["throughput"]
 
