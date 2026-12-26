@@ -74,7 +74,8 @@ max_items = 5
 # sensitive prompt/output content, so persisting them cannot be a default;
 # see the wire-http-bridge-transcript-capture openspec change).
 # 99 -> 100: retain the deployment's exact model redirect setting.
-max = 100
+# 100 -> 101: retain optional per-model native Codex auto-compaction thresholds.
+max = 101
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and
