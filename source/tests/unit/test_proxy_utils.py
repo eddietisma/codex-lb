@@ -26754,15 +26754,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
     trusted_payload = json.loads(trusted.text_data)
     assert trusted_payload["client_metadata"][marker] == "true"
     assert trusted_payload["reasoning"] == {"context": "all_turns", "effort": "high"}
-    assert trusted.request_state.fresh_upstream_request_is_retry_safe
-    assert trusted.request_state.fresh_upstream_request_text is not None
-    replay_payload = json.loads(trusted.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in replay_payload
-    assert replay_payload["input"] == trusted_payload["input"]
-    assert replay_payload["client_metadata"] == {"keep": "yes"}
-    assert replay_payload["reasoning"] == {"context": "last_turn", "effort": "high"}
-    # The marker-stripped fresh body is non-Lite, so swapping to it for a
-    # transparent replay must also clear the Lite acceptance flag.
+    # The user-only delta after an accepted prewarm does not restate
+    # the prewarm's context, so it must never be replayed without its anchor.
+    assert trusted.request_state.fresh_upstream_request_is_retry_safe is False
+    assert trusted.request_state.fresh_upstream_request_text is None
     assert trusted.request_state.responses_lite_model == "gpt-5.6-sol"
     assert trusted.request_state.fresh_upstream_request_responses_lite_model is None
 
@@ -26802,16 +26797,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
         "summary": "auto",
         "vendor_hint": 9,
     }
-    assert body_lite.request_state.fresh_upstream_request_text is not None
-    body_lite_replay = json.loads(body_lite.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in body_lite_replay
-    assert body_lite_replay["client_metadata"][marker] == "true"
-    assert body_lite_replay["reasoning"] == {
-        "context": "all_turns",
-        "summary": "auto",
-        "vendor_hint": 9,
-    }
-    assert body_lite.request_state.fresh_upstream_request_responses_lite_model == "gpt-5.6-sol"
+    # An anchor this connection never completed is not replayed
+    # anchorless, even when the body carries the Lite tool bundle.
+    assert body_lite.request_state.fresh_upstream_request_is_retry_safe is False
+    assert body_lite.request_state.fresh_upstream_request_text is None
 
 
 @pytest.mark.asyncio
@@ -27076,6 +27065,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_injected_anch
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=len(historical_input),
         last_completed_response_id="resp_completed_tool_search_anchor",
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
     )
 
@@ -27324,6 +27314,7 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(full_resend_input[:1]),
+        last_completed_input_covers_context=True,
     )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
@@ -27406,6 +27397,7 @@ async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([function_call]),
+        last_completed_input_covers_context=True,
     )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
@@ -27507,7 +27499,12 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
     full_resend_input: list[JsonValue] = [tool_search_call, tool_search_output, next_input]
     replay_safe_full_resend_input = [expected_tool_search_call, expected_tool_search_output, next_input]
-    continuity_state = proxy_service._WebSocketContinuityState()
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_count=1,
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([tool_search_call]),
+        last_completed_input_covers_context=True,
+    )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
     monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
@@ -27519,7 +27516,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
             {
                 "type": "response.create",
                 "model": "gpt-5.1",
-                "previous_response_id": "resp_untracked",
+                "previous_response_id": "resp_client_anchor",
                 "input": full_resend_input,
             },
         ),
@@ -27533,7 +27530,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     )
 
     upstream_payload = json.loads(prepared.text_data)
-    assert upstream_payload["previous_response_id"] == "resp_untracked"
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
     assert upstream_payload["input"] == [expected_tool_search_output, next_input]
     assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
     assert prepared.request_state.fresh_upstream_request_text is not None
@@ -27607,6 +27604,7 @@ def test_websocket_client_previous_response_full_resend_retry_requires_matching_
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(stored_prefix),
+        last_completed_input_covers_context=True,
     )
     mismatched_full_resend: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "different question"}]},
@@ -27689,7 +27687,10 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_output_bef
     )
 
 
-def test_websocket_client_previous_response_full_resend_retry_allows_self_contained_tool_history() -> None:
+@pytest.mark.parametrize("covers_context", [True, False])
+def test_websocket_client_previous_response_full_resend_retry_requires_complete_tool_history(
+    covers_context: bool,
+) -> None:
     self_contained_tool_history: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "run a command"}]},
         {"type": "function_call", "name": "shell_command", "call_id": "call_ok", "arguments": "{}"},
@@ -27701,13 +27702,23 @@ def test_websocket_client_previous_response_full_resend_retry_allows_self_contai
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_history,
-            continuity_state=None,
+            continuity_state=proxy_service._WebSocketContinuityState(
+                last_completed_input_count=1,
+                last_completed_response_id="resp_client_anchor",
+                last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(
+                    self_contained_tool_history[:1]
+                ),
+                last_completed_input_covers_context=covers_context,
+            ),
         )
-        is True
+        is covers_context
     )
 
 
-def test_websocket_client_previous_response_full_resend_retry_allows_tool_search_history() -> None:
+@pytest.mark.parametrize("known_anchor", [None, "resp_other_anchor", "resp_client_anchor"])
+def test_websocket_client_previous_response_full_resend_retry_checks_tool_search_history_anchor(
+    known_anchor: str | None,
+) -> None:
     self_contained_tool_search_history: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "search tools"}]},
         {
@@ -27725,14 +27736,18 @@ def test_websocket_client_previous_response_full_resend_retry_allows_tool_search
         {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
 
-    assert (
-        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
-            previous_response_id="resp_client_anchor",
-            input_value=self_contained_tool_search_history,
-            continuity_state=None,
-        )
-        is True
-    )
+    assert proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+        previous_response_id="resp_client_anchor",
+        input_value=self_contained_tool_search_history,
+        continuity_state=proxy_service._WebSocketContinuityState(
+            last_completed_input_count=1,
+            last_completed_response_id=known_anchor,
+            last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(
+                self_contained_tool_search_history[:1]
+            ),
+            last_completed_input_covers_context=True,
+        ),
+    ) is (known_anchor == "resp_client_anchor")
 
 
 @pytest.mark.asyncio
