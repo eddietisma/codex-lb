@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.modules.proxy.api as proxy_api
 import app.modules.proxy.service as proxy_service
+from app.core.auth import generate_unique_account_id
 from app.core.config.settings import get_settings
 from app.core.openai.models import CompactResponsePayload
-from app.core.usage.account_limits import AccountUsageLimitState
 from app.db.session import SessionLocal
+from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService
-from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
 from tests.integration.compact_test_helpers import _make_auth_json
 from tests.integration.test_http_responses_bridge import _FakeBridgeUpstreamWebSocket, _install_bridge_settings
 from tests.integration.test_proxy_websocket_responses import (
@@ -153,16 +152,25 @@ def test_websocket_redirects_reach_upstream_frame(
             )
             return await service.get_key_by_id(key.id)
 
+    raw_account_id = "redirect-websocket-account"
+    email = "redirect-websocket@example.invalid"
+    account_id = generate_unique_account_id(raw_account_id, email)
+
     async def connect(self, headers, **kwargs):
         selected_models.append(kwargs["model"])
-        return SimpleNamespace(id="redirect-account"), upstream
+        async with SessionLocal() as session:
+            account = await AccountsRepository(session).get_by_id(account_id)
+            assert account is not None
+            session.expunge(account)
+            return account, upstream
 
-    async def authorize_account(_balancer, _account_id):
-        return OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
-
-    monkeypatch.setattr(proxy_service.LoadBalancer, "authorize_account_fresh", authorize_account)
     monkeypatch.setattr(proxy_service.ProxyService, "_connect_proxy_websocket", connect)
     with TestClient(app_instance) as client:
+        auth = _make_auth_json(raw_account_id, email)
+        imported = client.post(
+            "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}
+        )
+        assert imported.status_code == 200
         api_key = client.portal.call(create_key)
 
         async def authorize(_authorization, *, request=None):
