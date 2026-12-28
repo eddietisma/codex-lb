@@ -252,6 +252,7 @@ from app.modules.proxy._service.observability import (
     _truncate_identifier as _truncate_identifier,
 )
 from app.modules.proxy._service.streaming.helpers import (
+    _bind_native_http_turn_owner,
     _classify_terminal_stream_error_frame,
     _finalize_stream_request_log,
     _HTTPPhaseLatencies,
@@ -628,8 +629,8 @@ class _StreamingMixin(_StreamingRetryMixin):
             if context_participant_recorded:
                 await record_context_dispatch(payload, api_key, account.id)
             event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
-            native_turn_owner_key = await _publish_http_response_owner(
-                proxy, event, first_payload, first, account_id_value, api_key, session_id, native_turn_owner_key
+            can_bind_turn = _publish_http_response_owner(
+                proxy, event, first_payload, first, account_id_value, api_key, session_id
             )
             preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
             error_response_id = tool_call_response_id_from_payload(first_payload) if event_type == "error" else None
@@ -791,6 +792,10 @@ class _StreamingMixin(_StreamingRetryMixin):
                         latencies.first_token_ms = _ttft_event_latency_ms(
                             event_type, first_payload, ttft_reasoning_deltas, attempt_started_at, now=clock.monotonic()
                         )
+                    # A rejected attempt retried internally must never own the client's marker.
+                    if native_turn_owner_key is not None and can_bind_turn:
+                        await _bind_native_http_turn_owner(proxy, native_turn_owner_key, account_id_value)
+                        native_turn_owner_key = None
                     settlement.downstream_visible = True
                     if event_type in _facade()._TEXT_DELTA_EVENT_TYPES:
                         settlement.downstream_text_visible = True
@@ -812,8 +817,8 @@ class _StreamingMixin(_StreamingRetryMixin):
                     continue
                 event = parse_sse_event_payload(event_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
                 response_id_is_local = isinstance(line, ParsedSseBlock) and line.response_id_is_local
-                native_turn_owner_key = await _publish_http_response_owner(
-                    proxy, event, event_payload, line, account_id_value, api_key, session_id, native_turn_owner_key
+                can_bind_turn = _publish_http_response_owner(
+                    proxy, event, event_payload, line, account_id_value, api_key, session_id
                 )
                 preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
                 malformed_error_rewrite = _rewrite_malformed_stream_error_event(
@@ -968,6 +973,9 @@ class _StreamingMixin(_StreamingRetryMixin):
                     continue
                 if event_payload is not None and not preserve_raw_sse_line:
                     line = format_sse_event(event_payload)
+                if native_turn_owner_key is not None and can_bind_turn:
+                    await _bind_native_http_turn_owner(proxy, native_turn_owner_key, account_id_value)
+                    native_turn_owner_key = None
                 settlement.downstream_visible = True
                 if event_type in _facade()._TEXT_DELTA_EVENT_TYPES:
                     settlement.downstream_text_visible = True

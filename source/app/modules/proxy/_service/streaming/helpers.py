@@ -552,7 +552,7 @@ def _is_background_json_ack(
     return stream is False and _canonical_background_ack_response_id(event_payload, event_type) is not None
 
 
-async def _publish_http_response_owner(
+def _publish_http_response_owner(
     proxy: _StreamingServiceProtocol,
     event: OpenAIEvent | None,
     event_payload: dict[str, JsonValue] | None,
@@ -560,30 +560,35 @@ async def _publish_http_response_owner(
     account_id: str,
     api_key: ApiKeyData | None,
     session_id: str | None,
-    native_turn_owner_key: str | None,
-) -> str | None:
-    """Return the pending marker key until a real upstream response accepts it."""
-    if event is None or event.response is None or not event.response.id or event_payload is None:
-        return native_turn_owner_key
-    if isinstance(block, ParsedSseBlock) and (block.is_local or block.response_id_is_local):
-        return native_turn_owner_key
-    if event_payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER):
-        return native_turn_owner_key
-    if native_turn_owner_key is not None and event.type in {"response.created", "response.completed"}:
-        # Codex can cancel a stream to steer the turn as soon as creation is visible.
-        async with proxy._repo_factory() as repos:
-            owner = await repos.sticky_sessions.insert_if_absent(
-                native_turn_owner_key, account_id, kind=StickySessionKind.CODEX_SESSION
-            )
-        resolve_required_account_id(("HTTP turn", owner), ("upstream response", account_id))
-        native_turn_owner_key = None
-    proxy._remember_websocket_previous_response_owner(
-        previous_response_id=event.response.id,
-        api_key_id=api_key.id if api_key is not None else None,
-        account_id=account_id,
-        session_id=session_id,
-    )
-    return native_turn_owner_key
+) -> bool:
+    """Remember real response IDs and report whether this frame can establish the turn owner."""
+    if event_payload is None or event_payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER):
+        return False
+    if isinstance(block, ParsedSseBlock) and block.is_local:
+        return False
+    # A real upstream error can precede response.created and have no response
+    # ID, or the formatter may have assigned a local ID to its envelope.
+    if (
+        event
+        and event.response
+        and event.response.id
+        and not (isinstance(block, ParsedSseBlock) and block.response_id_is_local)
+    ):
+        proxy._remember_websocket_previous_response_owner(
+            previous_response_id=event.response.id,
+            api_key_id=api_key.id if api_key is not None else None,
+            account_id=account_id,
+            session_id=session_id,
+        )
+        if event.type in {"response.created", "response.completed"}:
+            return True
+    return event_payload.get("type") in ("error", "response.failed")
+
+
+async def _bind_native_http_turn_owner(proxy: _StreamingServiceProtocol, key: str, account_id: str) -> None:
+    async with proxy._repo_factory() as repos:
+        owner = await repos.sticky_sessions.insert_if_absent(key, account_id, kind=StickySessionKind.CODEX_SESSION)
+    resolve_required_account_id(("HTTP turn", owner), ("upstream response", account_id))
 
 
 def _settle_background_ack(

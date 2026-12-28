@@ -9,6 +9,8 @@ from sqlalchemy import select
 
 import app.core.clients.proxy as core_proxy_module
 from app.core.clients.proxy import ProxyResponseError
+from app.core.types import JsonValue
+from app.core.utils.sse import format_local_sse_event
 from app.db.models import ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
@@ -104,9 +106,9 @@ def _image_history(image_url, *, position=-1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupt_first", [False, True])
+@pytest.mark.parametrize("first_outcome", ["completed", "interrupted", "error", "response.failed", "failover", "local"])
 async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
-    async_client, app_instance, promotion_transport, monkeypatch, interrupt_first
+    async_client, app_instance, promotion_transport, monkeypatch, first_outcome
 ):
     upstreams, _, dashboard = promotion_transport
     dashboard.http_downstream_transport_policy = "always_websocket"
@@ -115,9 +117,13 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     other = await _get_account(await _import_account(async_client, "acc_other", "other@example.com"))
     keys = [await _key(async_client, name) for name in ("owner", "unrelated")]
     calls = []
+    failover = first_outcome == "failover"
+    early_error = first_outcome in {"error", "response.failed", "local"}
 
     async def select_account(self, *args, **kwargs):
-        if calls:
+        if failover and not calls:
+            account = other
+        elif calls and calls[-1] == owner.chatgpt_account_id:
             assert kwargs["fallback_on_preferred_account_unavailable"] is False
             assert kwargs["preferred_account_is_continuity_owner"] is True
             account = owner if kwargs["preferred_account_id"] == owner.id else other
@@ -130,9 +136,19 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
         assert "x-codex-turn-state" not in headers
         assert image in json.dumps(payload.to_payload())
         calls.append(account_id)
+        if len(calls) == 1 and (early_error or failover):
+            code = "usage_limit_reached" if failover else "audio_processing_unavailable"
+            error: dict[str, JsonValue] = {"code": code, "type": "server_error", "message": "Please try again."}
+            frame: dict[str, JsonValue]
+            if first_outcome == "error":
+                frame = {"type": "error", "code": code, "message": error["message"]}
+            else:
+                frame = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+            yield format_local_sse_event(frame) if first_outcome == "local" else "data: " + json.dumps(frame) + "\n\n"
+            return
         response = {"id": f"resp_http_{len(calls)}", "object": "response", "status": "in_progress", "output": []}
         yield "data: " + json.dumps({"type": "response.created", "response": response}) + "\n\n"
-        if interrupt_first and len(calls) == 1:
+        if first_outcome == "interrupted" and len(calls) == 1:
             return
         response["status"] = "completed"
         yield "data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n"
@@ -143,23 +159,34 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     headers = {"user-agent": "codex_exec/0.180.0", "Authorization": f"Bearer {keys[0]['key']}"}
     image = "data:image/png;base64," + "AAAA" * 262144
     history = _image_history(image)
+    if early_error:
+        history.append({"type": "reasoning", "summary": [], "encrypted_content": "account-bound"})
     body = {"model": "gpt-5.4", "instructions": "test", "input": history, "stream": True}
     # A missing terminal aborts the native SSE body after the headers and
     # response.created are visible. Observe what reached the actual client.
-    transport = ASGITransport(app=app_instance, raise_app_exceptions=not interrupt_first)
+    transport = ASGITransport(app=app_instance, raise_app_exceptions=first_outcome != "interrupted")
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         first = await client.post(path, headers=headers, json=body)
-    assert first.status_code == 200 and "response.created" in first.text, first.text
-    assert ("response.completed" in first.text) is not interrupt_first
+    assert first.status_code == 200, first.text
+    if early_error:
+        assert "audio_processing_unavailable" in first.text and "response.created" not in first.text
+    else:
+        assert "response.created" in first.text
+        assert ("response.completed" in first.text) == (first_outcome != "interrupted")
     headers["x-codex-turn-state"] = first.headers["x-codex-turn-state"]
-    history.extend(
-        [
-            {"type": "reasoning", "summary": [], "encrypted_content": "account-bound"},
-            {"type": "function_call", "name": "inspect", "call_id": "call_1", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_1", "output": "done"},
-        ]
-    )
+    if not early_error:
+        history.extend(
+            [
+                {"type": "reasoning", "summary": [], "encrypted_content": "account-bound"},
+                {"type": "function_call", "name": "inspect", "call_id": "call_1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "done"},
+            ]
+        )
     second = await async_client.post(path, headers=headers, json=body)
+    if first_outcome == "local":
+        assert second.status_code == 502 and second.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert calls == [owner.chatgpt_account_id]
+        return
     assert second.status_code == 200 and "response.completed" in second.text, second.text
     assert second.headers["x-codex-turn-state"] == first.headers["x-codex-turn-state"]
     headers["Authorization"] = f"Bearer {keys[1]['key']}"
@@ -172,7 +199,7 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     conflict = await async_client.post(path, headers=headers, json=body)
     assert conflict.status_code == 502, conflict.text
     assert conflict.json()["error"]["code"] == "continuity_owner_conflict"
-    assert calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert calls == ([other.chatgpt_account_id] if failover else []) + [owner.chatgpt_account_id] * 2
     assert not upstreams
 
 
