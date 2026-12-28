@@ -561,27 +561,29 @@ async def _publish_http_response_owner(
     api_key: ApiKeyData | None,
     session_id: str | None,
     native_turn_owner_key: str | None,
-) -> None:
+) -> str | None:
+    """Return the pending marker key until a real upstream response accepts it."""
     if event is None or event.response is None or not event.response.id or event_payload is None:
-        return
+        return native_turn_owner_key
     if isinstance(block, ParsedSseBlock) and (block.is_local or block.response_id_is_local):
-        return
+        return native_turn_owner_key
     if event_payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER):
-        return
-    if native_turn_owner_key is not None and event.type == "response.completed":
-        # A bypass has no bridge session to register the returned marker.
-        # Bind only the completing attempt, before the client can send tool output.
+        return native_turn_owner_key
+    if native_turn_owner_key is not None and event.type in {"response.created", "response.completed"}:
+        # Codex can cancel a stream to steer the turn as soon as creation is visible.
         async with proxy._repo_factory() as repos:
             owner = await repos.sticky_sessions.insert_if_absent(
                 native_turn_owner_key, account_id, kind=StickySessionKind.CODEX_SESSION
             )
-        resolve_required_account_id(("HTTP turn", owner), ("completed response", account_id))
+        resolve_required_account_id(("HTTP turn", owner), ("upstream response", account_id))
+        native_turn_owner_key = None
     proxy._remember_websocket_previous_response_owner(
         previous_response_id=event.response.id,
         api_key_id=api_key.id if api_key is not None else None,
         account_id=account_id,
         session_id=session_id,
     )
+    return native_turn_owner_key
 
 
 def _settle_background_ack(

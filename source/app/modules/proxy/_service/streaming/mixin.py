@@ -628,7 +628,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             if context_participant_recorded:
                 await record_context_dispatch(payload, api_key, account.id)
             event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
-            await _publish_http_response_owner(
+            native_turn_owner_key = await _publish_http_response_owner(
                 proxy, event, first_payload, first, account_id_value, api_key, session_id, native_turn_owner_key
             )
             preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
@@ -812,7 +812,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                     continue
                 event = parse_sse_event_payload(event_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
                 response_id_is_local = isinstance(line, ParsedSseBlock) and line.response_id_is_local
-                await _publish_http_response_owner(
+                native_turn_owner_key = await _publish_http_response_owner(
                     proxy, event, event_payload, line, account_id_value, api_key, session_id, native_turn_owner_key
                 )
                 preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"

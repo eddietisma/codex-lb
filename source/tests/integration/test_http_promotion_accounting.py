@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 import app.core.clients.proxy as core_proxy_module
@@ -103,8 +104,9 @@ def _image_history(image_url, *, position=-1):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_first", [False, True])
 async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
-    async_client, app_instance, promotion_transport, monkeypatch
+    async_client, app_instance, promotion_transport, monkeypatch, interrupt_first
 ):
     upstreams, _, dashboard = promotion_transport
     dashboard.http_downstream_transport_policy = "always_websocket"
@@ -130,6 +132,8 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
         calls.append(account_id)
         response = {"id": f"resp_http_{len(calls)}", "object": "response", "status": "in_progress", "output": []}
         yield "data: " + json.dumps({"type": "response.created", "response": response}) + "\n\n"
+        if interrupt_first and len(calls) == 1:
+            return
         response["status"] = "completed"
         yield "data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n"
 
@@ -140,8 +144,13 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     image = "data:image/png;base64," + "AAAA" * 262144
     history = _image_history(image)
     body = {"model": "gpt-5.4", "instructions": "test", "input": history, "stream": True}
-    first = await async_client.post(path, headers=headers, json=body)
-    assert first.status_code == 200 and "response.completed" in first.text, first.text
+    # A missing terminal aborts the native SSE body after the headers and
+    # response.created are visible. Observe what reached the actual client.
+    transport = ASGITransport(app=app_instance, raise_app_exceptions=not interrupt_first)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        first = await client.post(path, headers=headers, json=body)
+    assert first.status_code == 200 and "response.created" in first.text, first.text
+    assert ("response.completed" in first.text) is not interrupt_first
     headers["x-codex-turn-state"] = first.headers["x-codex-turn-state"]
     history.extend(
         [
