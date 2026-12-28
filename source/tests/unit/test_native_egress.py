@@ -5,6 +5,7 @@ import contextlib
 import os
 import stat
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -1836,6 +1837,45 @@ async def test_native_response_releases_registration_when_cancel_waits_for_write
                 await asyncio.gather(task, return_exceptions=True)
     finally:
         await client.aclose()
+
+
+async def test_large_http_command_extends_only_the_write_deadline(tmp_path, monkeypatch):
+    client = SubprocessNativeEgressClient(tmp_path / "unused")
+    process = Mock(returncode=None)
+    client._process = process
+    command = {"type": "request", "body": "A" * 2048}
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(native_egress_module, "_LARGE_HTTP_COMMAND_BYTES", 1024)
+    monkeypatch.setattr(native_egress_module, "_HTTP_COMMAND_BYTES_PER_SECOND", 4096)
+    async with client._write_lock:
+        with pytest.raises(NativeEgressTransportError, match="dispatch timed out"):
+            await asyncio.wait_for(client._send_command(process, client._generation, command), timeout=0.25)
+    process.stdin.write.assert_not_called()
+    process.kill.assert_not_called()
+    process.stdin.drain.side_effect = lambda: asyncio.sleep(0.06)
+    await client._send_command(process, client._generation, command)
+    process.stdin.write.assert_called_once()
+    process.kill.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,size", [("request", 1024), ("request", 2048), ("cancel", 2048), ("websocket_send_text", 2048)]
+)
+async def test_native_dispatch_keeps_a_bounded_drain(tmp_path, monkeypatch, kind, size):
+    client = SubprocessNativeEgressClient(tmp_path / "unused")
+    process = Mock(returncode=None)
+    client._process = process
+    process.stdin.drain.side_effect = lambda: asyncio.sleep(1)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(native_egress_module, "_LARGE_HTTP_COMMAND_BYTES", 1024)
+    monkeypatch.setattr(native_egress_module, "_HTTP_COMMAND_BYTES_PER_SECOND", 1)
+    monkeypatch.setattr(native_egress_module, "_MAX_HTTP_WRITE_SECONDS", 0.04)
+    with pytest.raises(NativeEgressTransportError) as error:
+        await asyncio.wait_for(
+            client._send_command(process, client._generation, {"type": kind, "body": "A" * size}), timeout=0.25
+        )
+    assert error.value.is_dispatch_timeout and not error.value.retryable_same_contract
+    process.kill.assert_called_once()
 
 
 async def test_native_request_dispatch_times_out_when_real_helper_stops_reading(

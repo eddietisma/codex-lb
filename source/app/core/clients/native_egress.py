@@ -56,6 +56,9 @@ _NATIVE_EVENT_LINE_LIMIT = 24 * 1024 * 1024
 _NATIVE_STREAM_QUEUE_LIMIT = 4096
 _NATIVE_STREAM_QUEUE_BYTES_LIMIT = 32 * 1024 * 1024
 _NATIVE_CANCEL_TIMEOUT_SECONDS = 2.0
+_LARGE_HTTP_COMMAND_BYTES = 128 * 1024 * 1024
+_HTTP_COMMAND_BYTES_PER_SECOND = 32 * 1024 * 1024
+_MAX_HTTP_WRITE_SECONDS = 60.0
 _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS = 30.0
 _NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS = 180.0
 _NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES = 64 * 1024
@@ -1178,12 +1181,18 @@ class SubprocessNativeEgressClient:
     ) -> None:
         write_started = False
         try:
-            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS), self._write_lock:
+            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS) as deadline, self._write_lock:
                 if process is not self._process or generation != self._generation or process.returncode is not None:
                     raise NativeEgressTransportError("native helper exited before command dispatch")
                 stdin = process.stdin
                 if stdin is None:
                     raise NativeEgressTransportError("native helper stdin is unavailable")
+                # Large HTTP replays expand to base64 on the pipe. Extend only
+                # their write, after the normal shared-lock deadline has held.
+                body = command.get("body")
+                if command.get("type") == "request" and isinstance(body, str) and len(body) > _LARGE_HTTP_COMMAND_BYTES:
+                    seconds = min(_MAX_HTTP_WRITE_SECONDS, len(body) / _HTTP_COMMAND_BYTES_PER_SECOND)
+                    deadline.reschedule(asyncio.get_running_loop().time() + seconds)
                 encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
                 write_started = True
                 stdin.write(encoded)
