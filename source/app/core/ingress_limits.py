@@ -17,7 +17,7 @@ CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE: Final[str] = (
 MAX_DECOMPRESSED_BODY_BYTES: Final[int] = 32 * 1024 * 1024
 # Base Responses ingress for both the public and native routes.
 MAX_DECOMPRESSED_RESPONSES_BODY_BYTES: Final[int] = 128 * 1024 * 1024
-# Native Codex can send a larger full-history replay over HTTP. Keep the
-# downstream WebSocket ceiling and the public Responses body budget separate.
+# Native HTTP replays without a verified proxy key retain this ceiling.
+# All large replays share the slots, including verified requests without a cap.
 MAX_DECOMPRESSED_NATIVE_RESPONSES_BODY_BYTES: Final[int] = 256 * 1024 * 1024
 MAX_CONCURRENT_LARGE_NATIVE_RESPONSES_BODIES: Final[int] = 2

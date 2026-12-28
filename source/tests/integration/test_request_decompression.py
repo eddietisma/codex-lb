@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gzip
 import json
+import zlib
 from collections.abc import AsyncIterator
 
 import pytest
@@ -8,6 +10,8 @@ import zstandard as zstd
 from httpx import ASGITransport, AsyncByteStream, AsyncClient
 
 import app.core.middleware.request_body_limit as request_body_limit_module
+import app.modules.proxy.service as proxy_module
+from tests.integration.test_http_responses_bridge import _import_account
 
 pytestmark = pytest.mark.integration
 
@@ -169,6 +173,53 @@ async def test_native_codex_oversized_http_fallback_is_terminal(async_client, mo
     assert error["type"] == "invalid_request_error"
     assert "512 bytes" in error["message"]
     assert "Compact the conversation" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["declared", "chunked", "gzip", "deflate", "zstd", "gzip, zstd"])
+async def test_verified_native_replay_can_exceed_ingress_limit(async_client, monkeypatch, encoding):
+    await _import_account(async_client, "acc_replay", "replay@example.com")
+    key = await async_client.post("/api/api-keys/", json={"name": "replay"})
+    assert key.status_code == 200, key.text
+    headers = {
+        "Authorization": f"Bearer {key.json()['key']}",
+        "Content-Type": "application/json",
+        "User-Agent": "codex_exec/0.180.0",
+    }
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 32)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 256)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_NATIVE_RESPONSES_BODY_BYTES", 512)
+    history = "image history " * 8192
+    body = json.dumps({"model": "gpt-5.4", "input": history, "instructions": "test", "stream": True}).encode()
+    if encoding not in {"declared", "chunked"}:
+        headers["Content-Encoding"] = encoding
+        compress = {"zstd": zstd.ZstdCompressor().compress, "gzip": gzip.compress, "deflate": zlib.compress}
+        for layer in encoding.split(", "):
+            body = compress[layer](body)
+        assert len(body) < 512
+
+    def content():
+        return _ChunkedBody(body[:256], body[256:1024], body[1024:]) if encoding == "chunked" else body
+
+    dispatched = []
+
+    async def stream(payload, *args, **kwargs):
+        dispatched.append(history in json.dumps(payload.to_payload()))
+        yield 'data: {"type":"response.completed","response":{"id":"resp_full","status":"completed","output":[]}}\n\n'
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", stream)
+    path = "/backend-api/codex/responses"
+    bad = await async_client.post(
+        path, headers={**headers, "Authorization": "Bearer sk-clb-invalid"}, content=content()
+    )
+    assert bad.status_code == 400 and bad.json()["error"]["code"] == "payload_too_large"
+    sdk = await async_client.post(path, headers={**headers, "User-Agent": "OpenAI/Python"}, content=content())
+    assert sdk.status_code == 413
+    public = await async_client.post("/v1/responses", headers=headers, content=content())
+    assert public.status_code == 413
+    response = await async_client.post(path, headers=headers, content=content())
+    assert response.status_code == 200 and "response.completed" in response.text, response.text
+    assert dispatched == [True]
 
 
 @pytest.mark.asyncio

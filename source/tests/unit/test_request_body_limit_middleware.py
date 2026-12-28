@@ -129,7 +129,8 @@ async def test_only_native_responses_can_replay_above_the_base_budget(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_large_native_body_slots_are_shared_by_wire_and_decoded_requests(monkeypatch):
+@pytest.mark.parametrize("size", [192, 512])
+async def test_large_native_body_slots_are_shared_by_wire_and_decoded_requests(monkeypatch, size):
     _configure_limits(monkeypatch, general=32, responses=128)
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_NATIVE_RESPONSES_BODY_BYTES", 256)
     monkeypatch.setattr(request_body_limit_module, "MAX_CONCURRENT_LARGE_NATIVE_RESPONSES_BODIES", 1)
@@ -139,7 +140,7 @@ async def test_large_native_body_slots_are_shared_by_wire_and_decoded_requests(m
     async def hold_large_request(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["query_string"] == b"hold":
             message = await receive()
-            assert message["body"] == b"A" * 192
+            assert message["body"] == b"A" * size
             reader_started.set()
             await release_reader.wait()
         await send({"type": "http.response.start", "status": 204, "headers": []})
@@ -148,18 +149,26 @@ async def test_large_native_body_slots_are_shared_by_wire_and_decoded_requests(m
     middleware = RequestBodyLimitMiddleware(RequestDecompressionMiddleware(hold_large_request))
     path = "/backend-api/codex/responses"
     headers = [(b"user-agent", b"codex_exec/0.179.0")]
+    if size > 256:
+
+        async def verify(authorization):
+            assert authorization == "Bearer test-key"
+
+        monkeypatch.setattr(request_body_limit_module, "validate_required_proxy_api_key_authorization", verify)
+        headers.append((b"authorization", b"Bearer test-key"))
     compressed_scope = _http_scope(path, headers=[*headers, (b"content-encoding", b"zstd")])
     compressed_scope["query_string"] = b"hold"
-    compressed_body = zstd.ZstdCompressor().compress(b"A" * 192)
+    compressed_body = zstd.ZstdCompressor().compress(b"A" * size)
 
     task = asyncio.create_task(_run_direct(middleware, compressed_scope, _request_messages(compressed_body)))
     try:
         await asyncio.wait_for(reader_started.wait(), timeout=3)
-        declared_headers = [*headers, (b"content-length", b"192")]
+        declared_headers = [*headers, (b"content-length", str(size).encode())]
         attempted = _http_scope(path, headers=declared_headers)
         exhausted = await _run_direct(middleware, attempted, [])
         assert exhausted[0]["status"] == 503
-        assert _json_response_body(exhausted)["error"]["code"] == "proxy_overloaded"
+        error = _json_response_body(exhausted)["error"]
+        assert isinstance(error, dict) and error["code"] == "proxy_overloaded"
         small = await _run_direct(middleware, _http_scope(path, headers=headers), [])
         assert small[0]["status"] == 204
     finally:

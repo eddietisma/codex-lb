@@ -30,7 +30,7 @@ class _Readable(Protocol):
     def read(self, size: int = ...) -> bytes: ...
 
 
-def _read_limited(reader: _Readable, max_size: int) -> bytes:
+def _read_limited(reader: _Readable, max_size: int | None) -> bytes:
     buffer = bytearray()
     total = 0
     chunk_size = 64 * 1024
@@ -39,18 +39,20 @@ def _read_limited(reader: _Readable, max_size: int) -> bytes:
         if not chunk:
             break
         total += len(chunk)
-        if total > max_size:
+        if max_size is not None and total > max_size:
             raise _DecompressedBodyTooLarge(max_size)
         buffer.extend(chunk)
     return bytes(buffer)
 
 
-def _decompress_gzip(data: bytes, max_size: int) -> bytes:
+def _decompress_gzip(data: bytes, max_size: int | None) -> bytes:
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as reader:
         return _read_limited(reader, max_size)
 
 
-def _decompress_deflate(data: bytes, max_size: int) -> bytes:
+def _decompress_deflate(data: bytes, max_size: int | None) -> bytes:
+    if max_size is None:
+        return zlib.decompress(data)
     decompressor = zlib.decompressobj()
     buffer = bytearray()
     chunk_size = 64 * 1024
@@ -77,12 +79,12 @@ def _decompress_deflate(data: bytes, max_size: int) -> bytes:
     return bytes(buffer)
 
 
-def _decompress_zstd(data: bytes, max_size: int) -> bytes:
+def _decompress_zstd(data: bytes, max_size: int | None) -> bytes:
     with zstd.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
         return _read_limited(reader, max_size)
 
 
-def _decompress_body(data: bytes, encodings: list[str], max_size: int) -> bytes:
+def _decompress_body(data: bytes, encodings: list[str], max_size: int | None) -> bytes:
     supported = {"zstd", "gzip", "deflate", "identity"}
     if any(encoding not in supported for encoding in encodings):
         raise ValueError("Unsupported content-encoding")
@@ -96,19 +98,22 @@ def _decompress_body(data: bytes, encodings: list[str], max_size: int) -> bytes:
             result = _decompress_deflate(result, max_size)
         elif encoding == "identity":
             pass
-        if len(result) > max_size:
+        if max_size is not None and len(result) > max_size:
             raise _DecompressedBodyTooLarge(max_size)
     return result
 
 
-def _decompress_request_body(data: bytes, encodings: list[str], scope: Scope) -> bytes:
+async def _decompress_request_body(data: bytes, encodings: list[str], scope: Scope) -> bytes:
     max_size = request_body_limit_for_scope(scope)
     large_body = large_native_responses_body_admission(scope)
-    if large_body is not None and not large_body.acquired:
-        try:
-            return _decompress_body(data, encodings, large_body.base_limit)
-        except _DecompressedBodyTooLarge:
-            large_body.require(max_size)
+    if large_body is not None:
+        if not large_body.acquired:
+            try:
+                return _decompress_body(data, encodings, large_body.base_limit)
+            except _DecompressedBodyTooLarge:
+                large_body.require(large_body.base_limit + 1)
+        if await large_body.has_verified_key(Headers(scope=scope)):
+            return _decompress_body(data, encodings, None)
     return _decompress_body(data, encodings, max_size)
 
 
@@ -174,7 +179,7 @@ class RequestDecompressionMiddleware:
 
         body = await _drain_request_body(receive)
         try:
-            decompressed = _decompress_request_body(body, encodings, scope)
+            decompressed = await _decompress_request_body(body, encodings, scope)
         except LargeNativeResponsesBodyBusy:
             raise
         except _DecompressedBodyTooLarge:

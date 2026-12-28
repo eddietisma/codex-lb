@@ -11,8 +11,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.auth.dependencies import validate_required_proxy_api_key_authorization
 from app.core.clients.proxy import _is_native_codex_request
 from app.core.errors import SCIM_CONTENT_TYPE, dashboard_error, openai_error, scim_error
+from app.core.exceptions import ProxyAuthError
 from app.core.ingress_limits import (
     CODEX_RESPONSES_SIZE_RECOVERY_GUIDANCE,
     MAX_CONCURRENT_LARGE_NATIVE_RESPONSES_BODIES,
@@ -61,6 +63,22 @@ class LargeNativeResponsesBodyAdmission:
         self._limiter = limiter
         self.base_limit = base_limit
         self.acquired = False
+        self._verified: bool | None = None
+
+    async def has_verified_key(self, headers: Headers) -> bool:
+        # A native user agent alone cannot authorize an uncapped allocation.
+        # Endpoint authorization still runs independently after body parsing.
+        if self._verified is None:
+            values = headers.getlist("authorization")
+            if len(values) != 1:
+                return False
+            try:
+                await validate_required_proxy_api_key_authorization(values[0])
+            except ProxyAuthError:
+                self._verified = False
+            else:
+                self._verified = True
+        return self._verified
 
     def require(self, size: int) -> None:
         if size <= self.base_limit or self.acquired:
@@ -226,7 +244,11 @@ class RequestBodyLimitMiddleware:
             scope.setdefault("state", {})[_LARGE_NATIVE_BODY_STATE] = large_body
             limit = request_body_limit_for_scope(scope)
         declared_length = _declared_content_length(headers)
-        if declared_length is not None and declared_length > limit:
+
+        async def verified_native_replay() -> bool:
+            return large_body is not None and await large_body.has_verified_key(headers)
+
+        if declared_length is not None and declared_length > limit and not await verified_native_replay():
             response = request_ingress_error_response(
                 Request(scope),
                 status_code=413,
@@ -244,7 +266,7 @@ class RequestBodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > limit:
+                if received > limit and not await verified_native_replay():
                     _mark_request_body_limit_exceeded(scope)
                     raise _RequestBodyTooLarge
                 if large_body is not None:
