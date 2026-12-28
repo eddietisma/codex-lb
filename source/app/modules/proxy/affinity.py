@@ -207,6 +207,12 @@ def _codex_session_selection_key(key: str) -> str:
     return f"{_CODEX_SELECTION_KEY_PREFIX}:session_header:{digest}"
 
 
+def _native_http_turn_owner_key(turn_state: str, api_key_id: str | None) -> str:
+    # Keep minted HTTP aliases separate from client-controlled affinity keys.
+    digest = sha256(f"{api_key_id!r}\n{turn_state}".encode()).hexdigest()
+    return f"{_CODEX_SELECTION_KEY_PREFIX}:native_http_turn:{digest}"
+
+
 def _response_bound_thread_marker_key(thread_selection_key: str) -> str:
     digest = sha256(thread_selection_key.encode()).hexdigest()
     return f"{SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX}response_bound_thread:{digest}"

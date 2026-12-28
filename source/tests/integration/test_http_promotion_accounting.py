@@ -14,11 +14,14 @@ from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service import observability, support
 from app.modules.proxy._service.http_bridge import helpers, streaming
+from app.modules.proxy.load_balancer import AccountSelection
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions as cleanup_http_bridge_sessions,  # noqa: F401
 )
 from tests.integration.test_http_responses_bridge import (
     _collect_sse_events,
+    _get_account,
+    _import_account,
     _install_proxy_settings,
     _make_app_settings,
     _promotion_history,
@@ -97,6 +100,71 @@ def _image_history(image_url, *, position=-1):
     history = _promotion_history()
     history[position] = {"role": "user", "content": [{"type": "input_image", "image_url": image_url}]}
     return history
+
+
+@pytest.mark.asyncio
+async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
+    async_client, app_instance, promotion_transport, monkeypatch
+):
+    upstreams, _, dashboard = promotion_transport
+    dashboard.http_downstream_transport_policy = "always_websocket"
+    monkeypatch.setattr(core_proxy_module, "MAX_SSE_EVENT_BYTES", 3 * 1024 * 1024)
+    owner = await _get_account(await _import_account(async_client, "acc_owner", "owner@example.com"))
+    other = await _get_account(await _import_account(async_client, "acc_other", "other@example.com"))
+    keys = [await _key(async_client, name) for name in ("owner", "unrelated")]
+    calls = []
+
+    async def select_account(self, *args, **kwargs):
+        if calls:
+            assert kwargs["fallback_on_preferred_account_unavailable"] is False
+            assert kwargs["preferred_account_is_continuity_owner"] is True
+            account = owner if kwargs["preferred_account_id"] == owner.id else other
+        else:
+            account = owner
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def raw(payload, headers, access_token, account_id, **kwargs):
+        assert kwargs["upstream_stream_transport_override"] == "http"
+        assert "x-codex-turn-state" not in headers
+        assert image in json.dumps(payload.to_payload())
+        calls.append(account_id)
+        response = {"id": f"resp_http_{len(calls)}", "object": "response", "status": "in_progress", "output": []}
+        yield "data: " + json.dumps({"type": "response.created", "response": response}) + "\n\n"
+        response["status"] = "completed"
+        yield "data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n"
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select_account)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", raw)
+    path = "/backend-api/codex/responses"
+    headers = {"user-agent": "codex_exec/0.180.0", "Authorization": f"Bearer {keys[0]['key']}"}
+    image = "data:image/png;base64," + "AAAA" * 262144
+    history = _image_history(image)
+    body = {"model": "gpt-5.4", "instructions": "test", "input": history, "stream": True}
+    first = await async_client.post(path, headers=headers, json=body)
+    assert first.status_code == 200 and "response.completed" in first.text, first.text
+    headers["x-codex-turn-state"] = first.headers["x-codex-turn-state"]
+    history.extend(
+        [
+            {"type": "reasoning", "summary": [], "encrypted_content": "account-bound"},
+            {"type": "function_call", "name": "inspect", "call_id": "call_1", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "done"},
+        ]
+    )
+    second = await async_client.post(path, headers=headers, json=body)
+    assert second.status_code == 200 and "response.completed" in second.text, second.text
+    assert second.headers["x-codex-turn-state"] == first.headers["x-codex-turn-state"]
+    headers["Authorization"] = f"Bearer {keys[1]['key']}"
+    unrelated = await async_client.post(path, headers=headers, json=body)
+    assert unrelated.status_code == 502, unrelated.text
+    assert unrelated.json()["error"]["code"] == "previous_response_owner_unavailable"
+    headers["Authorization"] = f"Bearer {keys[0]['key']}"
+    await get_proxy_service_for_app(app_instance)._pin_file_account("file_other", other.id)
+    history.append({"role": "user", "content": [{"type": "input_file", "file_id": "file_other"}]})
+    conflict = await async_client.post(path, headers=headers, json=body)
+    assert conflict.status_code == 502, conflict.text
+    assert conflict.json()["error"]["code"] == "continuity_owner_conflict"
+    assert calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert not upstreams
 
 
 @pytest.mark.asyncio

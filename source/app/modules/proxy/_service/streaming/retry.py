@@ -68,7 +68,7 @@ from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
 from app.core.utils.sse import format_sse_event
-from app.db.models import Account
+from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._load_balancer.overload_backoff import (
     UPSTREAM_OVERLOAD_CODES,
@@ -105,6 +105,7 @@ from app.modules.proxy._service.websocket.helpers import (
 )
 from app.modules.proxy.affinity import (
     _is_synthesized_turn_state,
+    _native_http_turn_owner_key,
     _owner_lookup_session_id_from_headers,
     _prompt_cache_key_from_request_model,
     _sticky_key_for_responses_request,
@@ -547,16 +548,6 @@ class _StreamingRetryMixin:
         if rewritten_file_account_id is None and not file_account_resolution_complete:
             proxy._raise_for_unsupported_input_image_references(payload)
             rewritten_file_account_id = await proxy._resolve_file_account_for_responses(payload, headers)
-        affinity = _sticky_key_for_responses_request(
-            payload,
-            headers,
-            codex_session_affinity=codex_session_affinity,
-            openai_cache_affinity=openai_cache_affinity,
-            openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
-            sticky_threads_enabled=settings.sticky_threads_enabled,
-            api_key=api_key,
-            synthesized_turn_state=synthesized_turn_state,
-        )
         turn_state_owner_account_id: str | None = payload._codex_lb_turn_state_owner_account_id
         turn_state_owner_lookup_completed = payload._codex_lb_turn_state_owner_lookup_completed
         turn_state_header_present = _turn_state_header_present(headers)
@@ -576,6 +567,39 @@ class _StreamingRetryMixin:
                 fail_on_missing=(not turn_state_is_synthesized or payload._codex_lb_turn_state_owner_required),
                 allow_retired_owner_recovery=True,
             )
+        native_turn_owner_key = None
+        raw_owner = None
+        upstream_headers = headers
+        if (
+            codex_session_affinity
+            and request_transport == _REQUEST_TRANSPORT_HTTP
+            and _is_native_codex_request(headers)
+        ):
+            api_key_id = api_key.id if api_key is not None else None
+            if synthesized_turn_state is not None:
+                native_turn_owner_key = _native_http_turn_owner_key(synthesized_turn_state, api_key_id)
+            elif turn_state is not None and turn_state.startswith("http_turn_"):
+                async with proxy._repo_factory() as repos:
+                    raw_owner = await repos.sticky_sessions.get_account_id(
+                        _native_http_turn_owner_key(turn_state, api_key_id), kind=StickySessionKind.CODEX_SESSION
+                    )
+                if raw_owner is not None:
+                    turn_state_owner_account_id = resolve_required_account_id(
+                        ("bridge turn", turn_state_owner_account_id), ("HTTP turn", raw_owner)
+                    )
+                    # Keep verified local markers out of both upstream headers
+                    # and the unscoped, client-controlled sticky key space.
+                    upstream_headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+        affinity = _sticky_key_for_responses_request(
+            payload,
+            upstream_headers,
+            codex_session_affinity=codex_session_affinity,
+            openai_cache_affinity=openai_cache_affinity,
+            openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
+            sticky_threads_enabled=settings.sticky_threads_enabled,
+            api_key=api_key,
+            synthesized_turn_state=synthesized_turn_state,
+        )
         affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(
             "stream",
@@ -642,7 +666,7 @@ class _StreamingRetryMixin:
         )
         verified_fresh_replay_payload = (
             None
-            if bridge_required_account_id is not None
+            if bridge_required_account_id is not None or raw_owner is not None
             else _verified_cross_transport_fresh_replay(
                 proxy,
                 payload=payload,
@@ -1373,9 +1397,10 @@ class _StreamingRetryMixin:
                 inner_stream = proxy._stream_once(
                     account,
                     payload,
-                    headers,
+                    upstream_headers,
                     request_id,
                     False,
+                    native_turn_owner_key=native_turn_owner_key,
                     request_started_at=start,
                     affinity_observation=affinity_observation,
                     allow_transient_retry=True,
@@ -1869,6 +1894,7 @@ class _StreamingRetryMixin:
                 or turn_state_owner_account_id is not None
                 or bridge_required_account_id is not None
             )
+            continuity_owner = previous_response_owner_account_id or raw_owner
             file_required_preferred_account = rewritten_file_account_id is not None
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
@@ -1931,8 +1957,7 @@ class _StreamingRetryMixin:
                                 exclude_account_ids=excluded_account_ids,
                                 preferred_account_id=effective_preferred_account_id,
                                 preferred_account_is_continuity_owner=(
-                                    previous_response_owner_account_id is not None
-                                    and effective_preferred_account_id == previous_response_owner_account_id
+                                    continuity_owner is not None and effective_preferred_account_id == continuity_owner
                                 ),
                                 require_security_work_authorized=require_security_work_authorized,
                                 lease_kind="stream",
@@ -2846,9 +2871,10 @@ class _StreamingRetryMixin:
                             inner_stream = proxy._stream_once(
                                 account,
                                 payload,
-                                headers,
+                                upstream_headers,
                                 request_id,
                                 allow_retry_flag,
+                                native_turn_owner_key=native_turn_owner_key,
                                 request_started_at=start,
                                 affinity_observation=affinity_observation,
                                 allow_transient_retry=(

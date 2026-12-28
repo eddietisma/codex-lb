@@ -12910,3 +12910,16 @@ effective.
 - **WHEN** a supported proxy route receives a GPT-6 Sol request
 - **THEN** the upstream request and accounting use `gpt-6.1-sol`
 - **AND** catalogs never publish `gpt-6-sol:gpt-6.1-sol` as a model identifier
+
+### Requirement: Native HTTP fallback preserves the turn owner
+
+When a native Codex stream bypasses the HTTP bridge, the proxy MUST bind a newly issued turn marker to the account that completed the response before delivering the completion. The binding MUST be scoped to the requesting API key. A direct HTTP continuation MUST use that account and MUST NOT forward the local marker upstream.
+
+#### Scenario: An image-heavy tool result continues on the same account
+- **GIVEN** multiple accounts can serve a native Codex request that exceeds the bridge budget
+- **WHEN** the client echoes the returned marker with tool output and no previous response ID
+- **THEN** the proxy must send the complete history to the bound account even if another account is preferred for a fresh request
+
+#### Scenario: A different caller presents the marker
+- **WHEN** a different API key echoes the marker with a continuation that requires an owner
+- **THEN** the proxy must not reuse the original caller's binding or infer ownership from the marker format

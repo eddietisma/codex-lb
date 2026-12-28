@@ -79,6 +79,7 @@ from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
     AccountStatus,  # noqa: F401
+    StickySessionKind,
 )
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._load_balancer.overload_backoff import (
@@ -420,6 +421,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
+from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -550,7 +552,7 @@ def _is_background_json_ack(
     return stream is False and _canonical_background_ack_response_id(event_payload, event_type) is not None
 
 
-def _publish_http_response_owner(
+async def _publish_http_response_owner(
     proxy: _StreamingServiceProtocol,
     event: OpenAIEvent | None,
     event_payload: dict[str, JsonValue] | None,
@@ -558,6 +560,7 @@ def _publish_http_response_owner(
     account_id: str,
     api_key: ApiKeyData | None,
     session_id: str | None,
+    native_turn_owner_key: str | None,
 ) -> None:
     if event is None or event.response is None or not event.response.id or event_payload is None:
         return
@@ -565,6 +568,14 @@ def _publish_http_response_owner(
         return
     if event_payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER):
         return
+    if native_turn_owner_key is not None and event.type == "response.completed":
+        # A bypass has no bridge session to register the returned marker.
+        # Bind only the completing attempt, before the client can send tool output.
+        async with proxy._repo_factory() as repos:
+            owner = await repos.sticky_sessions.insert_if_absent(
+                native_turn_owner_key, account_id, kind=StickySessionKind.CODEX_SESSION
+            )
+        resolve_required_account_id(("HTTP turn", owner), ("completed response", account_id))
     proxy._remember_websocket_previous_response_owner(
         previous_response_id=event.response.id,
         api_key_id=api_key.id if api_key is not None else None,

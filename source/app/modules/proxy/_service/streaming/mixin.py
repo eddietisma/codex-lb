@@ -482,6 +482,7 @@ class _StreamingMixin(_StreamingRetryMixin):
         tool_call_dedupe: _WebSocketUpstreamControl | None = None,
         enforce_openai_sdk_contract: bool = True,
         thread_cache_identity: ThreadCacheIdentity | None = None,
+        native_turn_owner_key: str | None = None,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         clock = clock_for(proxy)
@@ -627,7 +628,9 @@ class _StreamingMixin(_StreamingRetryMixin):
             if context_participant_recorded:
                 await record_context_dispatch(payload, api_key, account.id)
             event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
-            _publish_http_response_owner(proxy, event, first_payload, first, account_id_value, api_key, session_id)
+            await _publish_http_response_owner(
+                proxy, event, first_payload, first, account_id_value, api_key, session_id, native_turn_owner_key
+            )
             preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
             error_response_id = tool_call_response_id_from_payload(first_payload) if event_type == "error" else None
             malformed_error_rewrite = _rewrite_malformed_stream_error_event(
@@ -809,7 +812,9 @@ class _StreamingMixin(_StreamingRetryMixin):
                     continue
                 event = parse_sse_event_payload(event_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
                 response_id_is_local = isinstance(line, ParsedSseBlock) and line.response_id_is_local
-                _publish_http_response_owner(proxy, event, event_payload, line, account_id_value, api_key, session_id)
+                await _publish_http_response_owner(
+                    proxy, event, event_payload, line, account_id_value, api_key, session_id, native_turn_owner_key
+                )
                 preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
                 malformed_error_rewrite = _rewrite_malformed_stream_error_event(
                     enforce_openai_sdk_contract=enforce_openai_sdk_contract,
