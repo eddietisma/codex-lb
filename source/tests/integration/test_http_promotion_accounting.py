@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -11,13 +12,16 @@ import app.core.clients.proxy as core_proxy_module
 from app.core.clients.proxy import ProxyResponseError
 from app.core.types import JsonValue
 from app.core.utils.sse import format_local_sse_event
-from app.db.models import ApiKeyUsageReservation
+from app.db.models import AccountStatus, ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.accounts.repository import AccountsRepository
+from app.modules.proxy import api as proxy_api_module
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service import observability, support
 from app.modules.proxy._service.http_bridge import helpers, streaming
 from app.modules.proxy.load_balancer import AccountSelection
+from app.modules.usage.repository import UsageRepository
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions as cleanup_http_bridge_sessions,  # noqa: F401
 )
@@ -25,6 +29,7 @@ from tests.integration.test_http_responses_bridge import (
     _collect_sse_events,
     _get_account,
     _import_account,
+    _install_bridge_settings,
     _install_proxy_settings,
     _make_app_settings,
     _promotion_history,
@@ -201,6 +206,70 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     assert conflict.json()["error"]["code"] == "continuity_owner_conflict"
     assert calls == ([other.chatgpt_account_id] if failover else []) + [owner.chatgpt_account_id] * 2
     assert not upstreams
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["quota", "committed", "paused", "stale", "reset", "partial", "missing"])
+async def test_native_http_turn_owner_quota_stops_retries(async_client, monkeypatch, cause):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    monkeypatch.setattr(core_proxy_module, "MAX_SSE_EVENT_BYTES", 3 * 1024 * 1024)
+    owner = await _import_account(async_client, "acc_pinned", "pinned@example.com")
+    key = await _key(async_client, "turn-quota")
+    calls = []
+
+    async def stream(payload, headers, access_token, account_id, **kwargs):
+        calls.append(account_id)
+        assert "x-codex-turn-state" not in headers
+        yield 'data: {"type":"response.completed","response":{"id":"resp_first","status":"completed","output":[]}}\n\n'
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", stream)
+    path = "/backend-api/codex/responses"
+    headers = {"user-agent": "codex_exec/0.180.0", "Authorization": f"Bearer {key['key']}"}
+    history = _image_history("data:image/png;base64," + "AAAA" * 262144)
+    body = {"model": "gpt-5.4", "instructions": "test", "input": history, "stream": True}
+    first = await async_client.post(path, headers=headers, json=body)
+    assert first.status_code == 200 and "response.completed" in first.text, first.text
+    await _import_account(async_client, "acc_backup", "backup@example.com")
+    now = datetime.now(tz=timezone.utc)
+    future = int(now.timestamp()) + 604800
+    async with SessionLocal() as session:
+        await AccountsRepository(session).update_status(
+            owner,
+            AccountStatus.PAUSED if cause == "paused" else AccountStatus.RATE_LIMITED,
+            reset_at=future,
+            blocked_at=int(now.timestamp()),
+        )
+        if cause != "missing":
+            await UsageRepository(session).add_entry(
+                account_id=owner,
+                window="secondary",
+                window_minutes=10080,
+                used_percent=90 if cause == "partial" else 100,
+                recorded_at=(now - timedelta(days=1) if cause == "stale" else now).replace(tzinfo=None),
+                reset_at=int(now.timestamp()) - 1 if cause == "reset" else future,
+            )
+    history.append({"type": "reasoning", "summary": [], "encrypted_content": "account-bound"})
+    marker = first.headers["x-codex-turn-state"]
+    if cause == "committed":
+        monkeypatch.setattr(proxy_api_module, "_HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS", 0.0)
+        monkeypatch.setattr(proxy_api_module, "_CAPACITY_STARTUP_SIGNAL_DISCOVERY_SECONDS", 0.0)
+    response = await async_client.post(path, headers={**headers, "x-codex-turn-state": marker}, json=body)
+    assert calls == ["acc_pinned"]
+    if cause == "committed":
+        assert response.status_code == 200 and "response.failed" in response.text
+        assert "invalid_prompt" in response.text and "new message" in response.text
+        return
+    if cause != "quota":
+        assert response.status_code == 502 and response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        return
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "invalid_prompt"
+    assert "new message" in response.json()["error"]["message"]
+    history.append({"role": "user", "content": "continue"})
+    fresh = await async_client.post(path, headers=headers, json=body)
+    assert fresh.status_code == 200 and "response.completed" in fresh.text
+    assert fresh.headers["x-codex-turn-state"] != marker
+    assert calls == ["acc_pinned", "acc_backup"]
 
 
 @pytest.mark.asyncio

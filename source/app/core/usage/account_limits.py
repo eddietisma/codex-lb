@@ -43,7 +43,7 @@ def evaluate_standard_usage_limit(
         return AccountUsageLimitState.DATA_UNAVAILABLE
 
     current_time = _as_utc(now) or datetime.now(timezone.utc)
-    relevant_rows = _relevant_standard_rows(
+    relevant_rows = relevant_standard_rows(
         plan_type=plan_type,
         primary=primary,
         secondary=secondary,
@@ -119,7 +119,7 @@ def effective_usage_limit_percent(
     return limit_percent
 
 
-def _relevant_standard_rows(
+def relevant_standard_rows(
     *,
     plan_type: str | None,
     primary: UsageWindowRow | None,

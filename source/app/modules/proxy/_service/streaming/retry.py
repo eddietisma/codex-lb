@@ -63,18 +63,21 @@ from app.core.resilience.network_recovery import (
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.core.usage.account_limits import relevant_standard_rows
 from app.core.usage.refresh_activity import track_refresh_requests
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
 from app.core.utils.sse import format_sse_event
-from app.db.models import Account, StickySessionKind
+from app.db.models import Account, AccountStatus, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._load_balancer.overload_backoff import (
     UPSTREAM_OVERLOAD_CODES,
     record_upstream_burst_rejection,
 )
 from app.modules.proxy._load_balancer.quarantine import quarantine_permanent_failure
+from app.modules.proxy._load_balancer.quota_selection import usage_entry_is_recent_enough
+from app.modules.proxy._service.http_bridge.request_submit import _load_owner_authorization
 from app.modules.proxy._service.observability import (
     _maybe_log_proxy_request_shape,
     _record_continuity_fail_closed,
@@ -132,6 +135,8 @@ from app.modules.proxy.helpers import (
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
 from app.modules.proxy.load_balancer import (
+    CONTINUITY_OWNER_POLICY_CONFLICT,
+    CONTINUITY_OWNER_UNAVAILABLE,
     SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
     AccountLease,
     AccountSelection,
@@ -203,6 +208,27 @@ def _resolve_http_downstream_transport(policy: str, *, payload: ResponsesRequest
     if normalized_policy == "always_websocket":
         return "websocket"
     return "websocket" if _http_downstream_request_is_sticky(payload, headers) else "http"
+
+
+async def _native_turn_owner_quota_exhausted(proxy: _StreamingServiceProtocol, account_id: str) -> bool:
+    # A missing selector candidate can also mean a pause or a policy change.
+    # Only a current, full usage window explains why the same turn cannot retry.
+    authorization = await _load_owner_authorization(proxy, account_id, timeout_seconds=2.0, surface="native HTTP")
+    snapshot = authorization.snapshot
+    if snapshot is None or snapshot.status not in {AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED}:
+        return False
+    windows = relevant_standard_rows(
+        plan_type=snapshot.plan_type, primary=snapshot.primary, secondary=snapshot.secondary, monthly=snapshot.monthly
+    )
+    now = clock_for(proxy).time()
+    return any(
+        window.used_percent is not None
+        and window.used_percent >= 100
+        and window.reset_at is not None
+        and window.reset_at > now
+        and usage_entry_is_recent_enough(window.recorded_at, now=now)
+        for window in windows
+    )
 
 
 def _verified_cross_transport_fresh_replay(
@@ -2358,6 +2384,22 @@ class _StreamingRetryMixin:
                             )
                             reason = "owner_conflict"
                             upstream_error_code = selection.error_code
+                        elif (
+                            preserve_native_failure_lifecycle
+                            and raw_owner == preferred_account_id
+                            and bridge_required_account_id is None
+                            and payload.previous_response_id is None
+                            and rewritten_file_account_id is None
+                            and selection.error_code in {CONTINUITY_OWNER_UNAVAILABLE, CONTINUITY_OWNER_POLICY_CONFLICT}
+                            and await _native_turn_owner_quota_exhausted(proxy, preferred_account_id)
+                        ):
+                            error_code = "turn_owner_quota_exhausted"
+                            message = (
+                                "The account serving this turn has reached its usage limit. "
+                                "Send a new message in this conversation to continue with an available account."
+                            )
+                            reason = "owner_quota_exhausted"
+                            upstream_error_code = selection.error_code
                         _record_continuity_fail_closed(
                             surface="http_stream",
                             reason=reason,
@@ -2385,6 +2427,12 @@ class _StreamingRetryMixin:
                             conversation_id=conversation_id,
                             client_ip=client_ip,
                         )
+                        if error_code == "turn_owner_quota_exhausted":
+                            # Codex retries 502 with the identical owner marker.
+                            # A new turn can select again without moving private state.
+                            raise ProxyResponseError(
+                                400, openai_error("invalid_prompt", message, error_type="invalid_request_error")
+                            )
                         # Native Codex clients consume terminal SSE events on
                         # the backend route. Preserve the established
                         # continuity-conflict event shape there, while HTTP
