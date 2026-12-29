@@ -69,7 +69,7 @@ from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
 from app.core.utils.sse import format_sse_event
-from app.db.models import Account, AccountStatus, StickySessionKind
+from app.db.models import Account, AccountStatus
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._load_balancer.overload_backoff import (
     UPSTREAM_OVERLOAD_CODES,
@@ -118,7 +118,7 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
-from app.modules.proxy.continuity import resolve_required_account_id
+from app.modules.proxy.continuity import lookup_native_http_turn_owner, resolve_required_account_id
 from app.modules.proxy.helpers import (
     _apply_error_metadata,
     _is_account_model_unsupported_error,
@@ -454,6 +454,7 @@ class _StreamingRetryMixin:
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         bridge_required_account_id: str | None = None,
+        native_http_turn_owner: str | None = None,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         scheduler = scheduler_for(proxy)
@@ -604,11 +605,10 @@ class _StreamingRetryMixin:
             api_key_id = api_key.id if api_key is not None else None
             if synthesized_turn_state is not None:
                 native_turn_owner_key = _native_http_turn_owner_key(synthesized_turn_state, api_key_id)
-            elif turn_state is not None and turn_state.startswith("http_turn_"):
-                async with proxy._repo_factory() as repos:
-                    raw_owner = await repos.sticky_sessions.get_account_id(
-                        _native_http_turn_owner_key(turn_state, api_key_id), kind=StickySessionKind.CODEX_SESSION
-                    )
+            else:
+                raw_owner = native_http_turn_owner or await lookup_native_http_turn_owner(
+                    proxy._repo_factory, turn_state, api_key_id
+                )
                 if raw_owner is not None:
                     turn_state_owner_account_id = resolve_required_account_id(
                         ("bridge turn", turn_state_owner_account_id), ("HTTP turn", raw_owner)

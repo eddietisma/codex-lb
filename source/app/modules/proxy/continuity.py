@@ -9,6 +9,9 @@ from typing import Protocol
 
 from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import openai_error
+from app.db.models import StickySessionKind
+from app.modules.proxy.affinity import _native_http_turn_owner_key
+from app.modules.proxy.repo_bundle import ProxyRepoFactory
 
 HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KIND = "internal_unanchored_parallel"
 HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KEY_PREFIX = "account-neutral-replay:v1:"
@@ -31,6 +34,17 @@ _HTTP_BRIDGE_SESSION_AFFINITY_HEADERS = frozenset(
     }
 )
 logger = logging.getLogger("app.modules.proxy.continuity")
+
+
+async def lookup_native_http_turn_owner(
+    repo_factory: ProxyRepoFactory, turn_state: str | None, api_key_id: str | None
+) -> str | None:
+    if turn_state is None or not turn_state.startswith("http_turn_"):
+        return None
+    async with repo_factory() as repos:
+        return await repos.sticky_sessions.get_account_id(
+            _native_http_turn_owner_key(turn_state, api_key_id), kind=StickySessionKind.CODEX_SESSION
+        )
 
 
 def make_http_bridge_account_neutral_replay_key(nonce: str) -> tuple[str, str]:

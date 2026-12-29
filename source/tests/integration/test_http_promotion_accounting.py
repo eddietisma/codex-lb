@@ -111,7 +111,9 @@ def _image_history(image_url, *, position=-1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_outcome", ["completed", "interrupted", "error", "response.failed", "failover", "local"])
+@pytest.mark.parametrize(
+    "first_outcome", ["completed", "interrupted", "error", "response.failed", "failover", "local", "compacted"]
+)
 async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     async_client, app_instance, promotion_transport, monkeypatch, first_outcome
 ):
@@ -139,7 +141,8 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
     async def raw(payload, headers, access_token, account_id, **kwargs):
         assert kwargs["upstream_stream_transport_override"] == "http"
         assert "x-codex-turn-state" not in headers
-        assert image in json.dumps(payload.to_payload())
+        if first_outcome != "compacted" or not calls:
+            assert image in json.dumps(payload.to_payload())
         calls.append(account_id)
         if len(calls) == 1 and (early_error or failover):
             code = "usage_limit_reached" if failover else "audio_processing_unavailable"
@@ -179,6 +182,8 @@ async def test_native_large_http_replay_keeps_tool_result_on_turn_owner(
         assert "response.created" in first.text
         assert ("response.completed" in first.text) == (first_outcome != "interrupted")
     headers["x-codex-turn-state"] = first.headers["x-codex-turn-state"]
+    if first_outcome == "compacted":
+        history[:] = _promotion_history("Shorter history after compaction")
     if not early_error:
         history.extend(
             [

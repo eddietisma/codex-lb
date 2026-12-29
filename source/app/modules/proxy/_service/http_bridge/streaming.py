@@ -292,6 +292,7 @@ from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.continuity import (
     is_http_bridge_account_neutral_replay,
+    lookup_native_http_turn_owner,
     make_http_bridge_account_neutral_replay_key,
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
@@ -1347,6 +1348,14 @@ class _HTTPBridgeStreamingMixin:
         bridge_configured_enabled = runtime_config.enabled
         if http_bridge_active is False:
             runtime_config = dataclasses.replace(runtime_config, enabled=False)
+        native_http_turn_owner = None
+        if codex_session_affinity and not forwarded_request and _is_native_codex_request(headers):
+            native_http_turn_owner = await lookup_native_http_turn_owner(
+                self._repo_factory, _sticky_key_from_turn_state_header(headers), api_key.id if api_key else None
+            )
+            if native_http_turn_owner is not None and runtime_config.enabled:
+                record_http_bridge_routing(stage="bypass", reason="direct_http_turn_owner")
+                runtime_config = dataclasses.replace(runtime_config, enabled=False)
         request_id = ensure_request_id()
         self._raise_for_unsupported_input_image_references(payload)
         # This dump is shared with the bridge attempt below (``bridge_payload``);
@@ -1432,7 +1441,8 @@ class _HTTPBridgeStreamingMixin:
         # apply to an admitted request (every part is inline by admission).
         force_upstream_stream_transport = (
             "http"
-            if oversized_native_inline_image
+            if native_http_turn_owner is not None
+            or oversized_native_inline_image
             or (
                 image_request
                 and not inline_image_shape_supported
@@ -1561,6 +1571,8 @@ class _HTTPBridgeStreamingMixin:
             retry_kwargs: dict[str, Any] = {}
             if bridge_required_account_id is not None:
                 retry_kwargs["bridge_required_account_id"] = bridge_required_account_id
+            if native_http_turn_owner is not None:
+                retry_kwargs["native_http_turn_owner"] = native_http_turn_owner
             retry_stream = stream_with_retry(
                 payload,
                 headers,
