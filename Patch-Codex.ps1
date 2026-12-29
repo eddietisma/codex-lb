@@ -604,7 +604,9 @@ function webpackModules(sources) {
   return result;
 }
 
-const webpackAtomModules = ['zTeN', 'qmMi', 'Q840', 'fo2r'];
+const webpackAtomModules = ['zTeN', 'qmMi', 'Q840', 'fo2r', 'KQsa'];
+// Atom hook modules whose reads go through scoped L/W selectors.
+const scopedAtomModules = ['fo2r', 'KQsa'];
 
 function transformWebpackUsage(sources) {
   const ID = '[A-Za-z_$][\\w$]*', entries = webpackModules(sources), output = new Map(), changes = [];
@@ -645,23 +647,22 @@ function transformWebpackUsage(sources) {
     ? select(entry => /\{canShowUsageBanners:[^,]+,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:/.test(entry.source) && entry.source.includes('.hardBlocked'), 'standalone usage state')
     : select(entry => /\{canShowUsageBanners:[^}]{0,500}lowerPriorityContent:[^}]{0,300}\}=/.test(entry.source), 'usage banner');
   const quotaScopeModule = importedModule(composer[0], quotaHead[7], 'scope module');
-  const threadKeyProp = quotaScopeModule === 'OWtl';
+  // App scope module: OWtl through 26.1215, K9HU from 26.1218.
+  const threadKeyProp = ['OWtl', 'K9HU'].includes(quotaScopeModule);
   let scopeAlias = quotaHead[7], scopeModule = quotaScopeModule, scopeAtom = quotaHead[8];
   let scopeResolver;
   if (threadKeyProp || quotaHead[9] === ',') {
     const routeEntry = threadKeyProp ? banners[0] : composer[0];
     let hooks = quotaHead[6];
-    if (threadKeyProp) {
-      const importFrom = id => one(routeEntry.source, new RegExp(`(?:[ ,])(${ID})=${escape(routeEntry.args[2])}\\("${id}"\\)`, 'g'), 'banner import ' + id)[1];
-      hooks = importFrom(atomModule);
-      scopeModule = 'Sd8U';
-      scopeAlias = importFrom(scopeModule);
-    }
-    const resolvePattern = new RegExp(`(${ID})=${memberCall(escape(hooks), scopeHook, shortExports)}${escape(scopeAlias)}\\.(${ID})\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=${memberCall(escape(scopeAlias), `(${ID})`, shortExports)}\\1\\)`, 'g');
+    if (threadKeyProp) hooks = one(routeEntry.source, new RegExp(`(?:[ ,])(${ID})=${escape(routeEntry.args[2])}\\("${atomModule}"\\)`, 'g'), 'banner import ' + atomModule)[1];
+    // The banner reads the composer scope; its module ID changes between builds, so resolve it from the import.
+    const alias = threadKeyProp ? `(${ID})` : `(${escape(scopeAlias)})`;
+    const resolvePattern = new RegExp(`(${ID})=${memberCall(escape(hooks), scopeHook, shortExports)}${alias}\\.(${ID})\\);${ID}\\[\\d+\\]!==\\1\\?\\(${ID}=${memberCall('\\2', `(${ID})`, shortExports)}\\1\\)`, 'g');
     const resolvers = new Map([...routeEntry.source.matchAll(resolvePattern)]
-      .filter(match => threadKeyProp || match[2] === scopeAtom).map(match => [match[2] + '.' + match[3], match.slice(2)]));
+      .filter(match => threadKeyProp || match[3] === scopeAtom).map(match => [match.slice(2).join('.'), match.slice(2)]));
     assert.equal(resolvers.size, 1, 'Unsupported webpack route thread resolver');
-    [[scopeAtom, scopeResolver]] = resolvers.values();
+    [[scopeAlias, scopeAtom, scopeResolver]] = resolvers.values();
+    if (threadKeyProp) scopeModule = importedModule(routeEntry, scopeAlias, 'banner scope module');
   } else {
     scopeResolver = one(composer[0].source.slice(quotaHead.index, quotaHead.index + 700), new RegExp(`\\(0,${escape(scopeAlias)}\\.(${ID})\\)\\(${escape(quotaHead[5])}\\)`, 'g'), 'thread resolver')[1];
   }
@@ -737,8 +738,9 @@ function transformWebpackUsage(sources) {
   }
   const adapters = select(entry => entry.source.includes('CodexComposerAdapter:') && entry.source.includes('submitDisabled:'), 'composer adapter');
   for (const entry of adapters) {
-    const quotaAlias = one(entry.source, new RegExp(`(${ID})=${escape(entry.args[2])}\\("a6kU"\\)`, 'g'), 'adapter workspace quota import')[1];
-    const scopedReads = atomModule === 'fo2r';
+    // Workspace quota module: a6kU through 26.1215, nbh6 from 26.1218.
+    const quotaAlias = one(entry.source, new RegExp(`(${ID})=${escape(entry.args[2])}\\("(?:a6kU|nbh6)"\\)`, 'g'), 'adapter workspace quota import')[1];
+    const scopedReads = scopedAtomModules.includes(atomModule);
     const quota = scopedReads
       ? one(entry.source, new RegExp(`(${ID})=${memberCall(`(${ID})`, shortExports ? 'L' : 'L7', shortExports)}${memberCall(`(${ID})`, shortExports ? 'W' : 'WT', shortExports)}${escape(quotaAlias)}\\.o,(${ID})\\)\\)`, 'g'), 'adapter scoped quota reason')
       : hostQuotaReason
@@ -778,13 +780,13 @@ function transformWebpackWorkspaces(sources) {
   const assert = require('node:assert/strict'), vm = require('node:vm');
   const output = new Map(), changes = [], modules = [];
   for (const [file, source] of sources) {
-    if (!source.includes('export const __webpack_modules__=') || !source.includes('orderedPinnedProjectGroups:')) continue;
+    if (!source.includes('export const __webpack_modules__=') || !['orderedPinnedProjectGroups:', 'activeThreadIsPinned:'].some(marker => source.includes(marker))) continue;
     const table = vm.runInNewContext(source.replaceAll('export const ', 'const ') + '\n;__webpack_modules__', Object.create(null), { timeout: 1000 });
     for (const [id, fn] of Object.entries(table)) modules.push({ file, id, code: fn.toString() });
   }
   const unique = (items, label) => { assert.equal(items.length, 1, 'Unsupported app layout: ' + label); return items[0]; };
   const sidebar = unique(modules.filter(item => item.code.includes('activeThreadIsPinned:') &&
-    (item.code.includes('{orderedPinnedProjectGroups:') || /\{layout:\w+,entries:\w+,projectFilters:/.test(item.code))), 'webpack sidebar');
+    (item.code.includes('{orderedPinnedProjectGroups:') || /\{layout:\w+,entries:\w+,projectFilters:/.test(item.code) || item.code.includes('"sidebarElectron.priorityThreads.refresh"'))), 'webpack sidebar');
   const metadata = unique(modules.filter(item => item.code.includes('localProjects:') && item.code.includes('resolvedProjectsWithThreads:') && item.code.includes('orderedPinnedProjectGroups:')), 'webpack workspace metadata');
   const ID = '[A-Za-z_$][\\w$]*', esc = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let code = sidebar.code;
@@ -792,28 +794,70 @@ function transformWebpackWorkspaces(sources) {
   const requireName = code.match(/^[^(]+\([^,]+,[^,]+,([^,)]+)\)/)[1];
   const imported = id => one(new RegExp(`(${ID})=${esc(requireName)}\\("${id}"\\)`, 'g'), 'sidebar import ' + id)[1];
   if (!code.includes('{orderedPinnedProjectGroups:')) {
-    const react = imported('PsLZ'), jsx = imported('Kkz8'), atoms = imported('fo2r'), root = imported('OWtl');
-    const selector = imported(metadata.id), native = imported('DZgh'), scoped = imported('RqCy'), store = imported('vGdt');
-    const threads = imported('r6TF'), projects = imported('FHI1'), priority = imported('ys6k');
-    const scope = `${atoms}.g(${root}.u)`;
-    const wrap = (pattern, count, filter, label) => {
-      const matches = [...code.matchAll(pattern)];
-      assert.equal(matches.length, count, 'Unsupported app layout: ' + label);
-      code = code.replace(pattern, (_, read) => _.replace(read, `codexLbWorkspace.${filter}(${read},${scope})`));
+    // 26.1218 renumbered the webpack modules; each list starts with the 26.1215 ID.
+    const moduleId = (alternatives, label) => unique(alternatives.filter(id => code.includes(`${requireName}("${id}")`)), 'sidebar module ' + label);
+    const ids = {
+      atoms: moduleId(['fo2r', 'KQsa'], 'atoms'), root: moduleId(['OWtl', 'K9HU'], 'scope'),
+      native: moduleId(['DZgh', 'JFmp'], 'native'), scoped: moduleId(['RqCy', 'fsOb'], 'scoped'), store: moduleId(['vGdt', 'blRf'], 'store'),
+      threads: moduleId(['r6TF', 'OLp1'], 'threads'), projects: moduleId(['FHI1', 'eetT'], 'projects'), priority: moduleId(['ys6k', 'Pe47'], 'priority'),
+      conversations: moduleId(['Kktf', 'mnex'], 'conversations'), storage: moduleId(['Wbxh', 'UDwz'], 'storage'), keys: moduleId(['wS3P', 'zi5V'], 'storage keys'),
+    };
+    const resultRead = new RegExp(`,\\{(?:layout:${ID},)?entries:${ID},projectFilters:${ID}\\}=`);
+    // 26.1218 moved the sidebar projection read into a separate hook module.
+    const data = resultRead.test(code) ? sidebar : unique(modules.filter(item => item !== metadata && resultRead.test(item.code)), 'webpack sidebar data');
+    const targets = [...new Set([sidebar, data])].map(item => {
+      const req = item.code.match(/^[^(]+\([^,]+,[^,]+,([^,)]+)\)/)[1];
+      const alias = id => {
+        const matches = [...item.code.matchAll(new RegExp(`(${ID})=${esc(req)}\\("${id}"\\)`, 'g'))];
+        assert(matches.length <= 1, 'Unsupported app layout: duplicate import ' + id);
+        return matches[0]?.[1];
+      };
+      return { item, req, alias, code: item.code };
+    });
+    const wrap = (count, filter, label, pattern) => {
+      let total = 0;
+      for (const target of targets) {
+        const regex = pattern(target);
+        if (!regex) continue;
+        const scope = `${target.alias(ids.atoms)}.g(${target.alias(ids.root)}.u)`;
+        target.code = target.code.replace(regex, (match, read) => { total++; return match.replace(read, `codexLbWorkspace.${filter}(${read},${scope})`); });
+      }
+      assert.equal(total, count, 'Unsupported app layout: ' + label);
       changes.push({ name: label });
     };
-    const read = `${esc(atoms)}\\._\\(`;
-    wrap(new RegExp(`(${read}${esc(selector)}\\.O,${ID}\\))(?=,\\{layout:${ID},entries:${ID},projectFilters:)`, 'g'), 1, 'filterResult', 'workspace sidebar filtering');
-    wrap(new RegExp(`(${read}${esc(native)}\\.\\$,${ID}\\))`, 'g'), 2, 'filterNative', 'workspace native sidebar filtering');
-    wrap(new RegExp(`(${read}${esc(priority)}\\.(?:B|f),${ID}\\)|${esc(store)}\\.L\\(${esc(scoped)}\\.W\\(${esc(priority)}\\.j,${ID}\\)\\))`, 'g'), 3, 'filterPriority', 'workspace priority filtering');
-    wrap(new RegExp(`(${read}${esc(priority)}\\.I,${ID}\\))(?=,${ID}=)`, 'g'), 1, 'filterPriorityPage', 'workspace priority sections');
-    const container = one(new RegExp(`function ${ID}\\((${ID})\\)\\{let ${ID}(?:,${ID})*=\\(0,${ID}\\.c\\)\\(\\d+\\),\\{activeThreadKey:${ID},activeThreadIsPinned:`, 'g'), 'native sidebar container');
-    code = code.replace(container[0], container[0].replace('{let ', `{${container[1]}=codexLbWorkspace.withControls(${container[1]});let `));
+    const reader = (target, ...needed) => {
+      const aliases = needed.map(id => target.alias(id));
+      return aliases.every(Boolean) && target.alias(ids.atoms) && [`${esc(target.alias(ids.atoms))}\\._\\(`, ...aliases.map(esc)];
+    };
+    wrap(1, 'filterResult', 'workspace sidebar filtering', target => {
+      const [read, selector] = reader(target, metadata.id) || [];
+      return read && new RegExp(`(${read}${selector}\\.O,${ID}\\))(?=,\\{(?:layout:${ID},)?entries:${ID},projectFilters:)`, 'g');
+    });
+    wrap(2, 'filterNative', 'workspace native sidebar filtering', target => {
+      const [read, native] = reader(target, ids.native) || [];
+      return read && new RegExp(`(${read}${native}\\.\\$,${ID}\\))`, 'g');
+    });
+    wrap(3, 'filterPriority', 'workspace priority filtering', target => {
+      const [read, priority, store, scoped] = reader(target, ids.priority, ids.store, ids.scoped) || [];
+      return read && new RegExp(`(${read}${priority}\\.(?:B|f),${ID}\\)|${store}\\.L\\(${scoped}\\.W\\(${priority}\\.j,${ID}\\)\\))`, 'g');
+    });
+    wrap(1, 'filterPriorityPage', 'workspace priority sections', target => {
+      const [read, priority] = reader(target, ids.priority) || [];
+      return read && new RegExp(`(${read}${priority}\\.I,${ID}\\))(?=,${ID}=)`, 'g');
+    });
+    const shell = targets[0];
+    const container = unique([...shell.code.matchAll(new RegExp(`function ${ID}\\((${ID})\\)\\{(?:"use forget";)?let ${ID}(?:,${ID})*=\\(0,${ID}\\.c\\)\\(\\d+\\),\\{(?:activeThreadKey:${ID},activeThreadIsPinned:|threads:${ID},fadeAtFooter:)`, 'g'))], 'native sidebar container');
+    shell.code = shell.code.replace(container[0], container[0].replace('let ', `${container[1]}=codexLbWorkspace.withControls(${container[1]});let `));
     changes.push({ name: 'workspace sidebar tabs' });
-    const metadataCallback = `(scope,item)=>{let id=item.conversation?.gizmo_id??scope.get(${requireName}("Kktf").S,item.conversation?.id??item.conversationId);return{localProjects:id==null?[]:Object.values(${requireName}("Wbxh").F(scope.get,${requireName}("wS3P").h6.LOCAL_PROJECTS)??{}).filter(project=>project.chatGptBacking?.projectId===id)}}`;
-    const helper = `const codexLbWorkspace=(${createWorkspaceFilter.toString()})(()=>${react},()=>${jsx},()=>${threads}.h,id=>${projects}.e(id),id=>${projects}.k(id),${metadataCallback});`;
-    code = code.replace('{', () => '{' + helper);
-    output.set(sidebar.file, sources.get(sidebar.file).replace(sidebar.code, () => code));
+    for (const target of targets) {
+      const req = target.req, use = id => `${req}(${JSON.stringify(id)})`;
+      const metadataCallback = `(scope,item)=>{let id=item.conversation?.gizmo_id??scope.get(${use(ids.conversations)}.S,item.conversation?.id??item.conversationId);return{localProjects:id==null?[]:Object.values(${use(ids.storage)}.F(scope.get,${use(ids.keys)}.h6.LOCAL_PROJECTS)??{}).filter(project=>project.chatGptBacking?.projectId===id)}}`;
+      // The sidebar and its data hook live in separate modules; share one filter so both see the same selection.
+      const helper = `const codexLbWorkspace=globalThis.codexLbWorkspace??=(${createWorkspaceFilter.toString()})(()=>${use('PsLZ')},()=>${use('Kkz8')},()=>${use(ids.threads)}.h,id=>${use(ids.projects)}.e(id),id=>${use(ids.projects)}.k(id),${metadataCallback});`;
+      target.code = target.code.replace('{', () => '{' + helper);
+      const file = target.item.file;
+      output.set(file, (output.get(file) ?? sources.get(file)).replace(target.item.code, () => target.code));
+    }
     const local = unique([...metadata.code.matchAll(new RegExp(`localProjects:(${ID}),resolvedProjectsWithThreads:(${ID}),tasks:`, 'g'))], 'project roots');
     const projectReturn = unique([...metadata.code.matchAll(new RegExp(`return\\{tasks:${ID},localProjects:${esc(local[1])},links:`, 'g'))], 'project projection');
     const projectionReturn = unique([...metadata.code.matchAll(new RegExp(`return\\{\\.\\.\\.(${ID})\\.projection,projectOrder:`, 'g'))], 'layout projection');
@@ -884,7 +928,8 @@ function transformWebpackPermissions(sources) {
   for (const [asset, source] of sources) {
     if (!source.includes('sourcePermissionSelection:')) continue;
     const modules = require('node:vm').runInNewContext(source.replaceAll('export const ', 'const ') + '\n;__webpack_modules__', Object.create(null), { timeout: 1000 });
-    const resolverModule = modules.eYlV ?? modules.A8df;
+    // Delegated permission resolver: eYlV, then A8df in 26.1215 and efTH in 26.1218.
+    const resolverModule = modules.eYlV ?? modules.A8df ?? modules.efTH;
     if (!resolverModule) continue;
     const shortExports = !modules.eYlV;
     const originalModule = resolverModule.toString();
@@ -897,7 +942,7 @@ function transformWebpackPermissions(sources) {
     assert(at >= 0 && end > at, 'Unsupported webpack delegated permission helper');
     const original = originalModule.slice(at, end).trimEnd();
     if (shortExports) {
-      const m = original.match(new RegExp(`^function ${esc(name)}\\((${ID}),(${ID}),(${ID}),(${ID}),(${ID})\\)\\{if\\(null==\\2\\)return null;let (${ID})=(${ID})\\.uL\\(\\2\\);if\\(null!=\\4\\)\\{if\\(\\4!==\\3\\)return null\\}else if\\(\\1\\.get\\((${ID})\\.u,\\6\\)!==\\3\\)return null;let (${ID})=\\1\\.get\\(\\8\\.d,\\6\\),(${ID})=\\1\\.get\\(\\8\\.t,\\6\\),(${ID})=null!=\\5&&\\10===\\5&&\\1\\.get\\(${ID}\\.a,\\3\\)\\?${ID}\\.o\\(\\9,\\1\\.get\\(\\8\\.uw,\\6\\)\\):\\9;if\\(null==\\11\\)return null;let (${ID})=\\7\\.fD\\(\\11\\);return null==\\12\\?null:\\{agentMode:\\12,reviewer:\\1\\.get\\(\\8\\.Yq,\\6\\)\\?\\?\\11\\.approvalsReviewer,next:\\1\\.get\\(\\8\\.uw,\\6\\),permissions:\\11,permissionProfileId:\\11\\.activePermissionProfile\\?\\.id\\?\\?null,sourceCwd:\\10\\}\\}$`));
+      const m = original.match(new RegExp(`^function ${esc(name)}\\((${ID}),(${ID}),(${ID}),(${ID}),(${ID})\\)\\{(?:"[^"]*";)?if\\(null==\\2\\)return null;let (${ID})=(${ID})\\.uL\\(\\2\\);if\\(null!=\\4\\)\\{if\\(\\4!==\\3\\)return null\\}else if\\(\\1\\.get\\((${ID})\\.u,\\6\\)!==\\3\\)return null;let (${ID})=\\1\\.get\\(\\8\\.d,\\6\\),(${ID})=\\1\\.get\\(\\8\\.t,\\6\\),(${ID})=null!=\\5&&\\10===\\5&&\\1\\.get\\(${ID}\\.a,\\3\\)\\?${ID}\\.o\\(\\9,\\1\\.get\\(\\8\\.uw,\\6\\)\\):\\9;if\\(null==\\11\\)return null;let (${ID})=\\7\\.fD\\(\\11\\);return null==\\12\\?null:\\{agentMode:\\12,reviewer:\\1\\.get\\(\\8\\.Yq,\\6\\)\\?\\?\\11\\.approvalsReviewer,next:\\1\\.get\\(\\8\\.uw,\\6\\),permissions:\\11,permissionProfileId:\\11\\.activePermissionProfile\\?\\.id\\?\\?null,sourceCwd:\\10\\}\\}$`));
       assert(m, 'Unsupported webpack delegated permission helper changed');
       const [, scope, thread, host, sourceHost, , key, threadApi, atoms, permissions, sourceCwd] = m;
       const clients = new Set([...originalModule.matchAll(new RegExp(`await (${ID})\\.V\\(${ID},${ID}\\)\\.sendRequest\\("config/read"`, 'g'))].map(match => match[1]));

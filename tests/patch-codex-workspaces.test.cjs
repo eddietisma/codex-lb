@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
+const vm = require('node:vm');
 const { test } = require('node:test');
 
 const scriptPath = path.join(__dirname, '..', 'Patch-Codex.ps1');
@@ -224,4 +225,43 @@ test('priority and grouped recent items use explicit roots, including linked gen
 
 test('unknown app layouts stop before patching', () => {
   assert.throws(() => transformWorkspaces('export {};'), /Unsupported app layout/);
+});
+
+test('the 26.1218 sidebar and its separate data hook share one workspace filter', () => {
+  const sidebar = `export const __webpack_modules__={
+RSO8(e,t,n){var i=n("tB0X"),c=n("KQsa"),p=n("K9HU"),l=n("fsOb"),tN=n("blRf"),lm=n("Pe47"),al=n("JFmp"),sv=n("STaH"),d=n("PsLZ"),r=n("Kkz8"),sg=n("OLp1"),ee=n("eetT"),ls=n("mnex"),oB=n("UDwz"),tn=n("zi5V");
+n.d(t,{workspace:()=>codexLbWorkspace});
+function priority(U){let a="sidebarElectron.priorityThreads.refresh",Z=c._(lm.B,U),Y=c._(lm.f,U);return [Z,Y]}
+function page(u){let v=c._(lm.I,u),y=0;return v}
+function native(H){let el=c._(al.$,H),eo=tN.L(l.W(lm.j,H)),ec=null!=eo;return [el,eo]}
+function gn(e){let t,v=(0,i.c)(5),{threads:y,fadeAtFooter:b,topContent:R}=e;return {activeThreadIsPinned:!1,topContent:R}}
+}};`;
+  const data = `export const __webpack_modules__={
+PVhA(e,t,n){var a=n("KQsa"),E=n("K9HU"),el=n("STaH"),et=n("JFmp"),C=n("eetT");
+n.d(t,{workspace:()=>codexLbWorkspace});
+function useData(tp,e){let th=a._(el.O,tp),{entries:tf,projectFilters:tm}=th,f=a._(et.$,e);return [th,f]}
+},
+STaH(e,t,n){
+function projects(C,M,I,z){let U={localProjects:C,resolvedProjectsWithThreads:M,tasks:I};return{tasks:I,localProjects:C,links:z}}
+function layout(T,L){return{...T.projection,projectOrder:1,orderedPinnedProjectGroups:L}}
+}};`;
+  const { output, changes } = loaded.exports.transformWebpackWorkspaces(new Map([['sidebar.js', sidebar], ['data.js', data]]));
+  assert.deepEqual(changes.map(change => change.name), ['workspace sidebar filtering', 'workspace native sidebar filtering',
+    'workspace priority filtering', 'workspace priority sections', 'workspace sidebar tabs', 'workspace repository metadata']);
+  assert.match(output.get('data.js'), /codexLbWorkspace\.filterResult\(a\._\(el\.O,tp\),a\.g\(E\.u\)\)/);
+  assert.match(output.get('data.js'), /codexLbWorkspace\.filterNative\(a\._\(et\.\$,e\),a\.g\(E\.u\)\)/);
+  assert.match(output.get('sidebar.js'), /function gn\(e\)\{e=codexLbWorkspace\.withControls\(e\);let /);
+  const context = vm.createContext({});
+  const load = file => {
+    const modules = vm.runInContext('(()=>{' + output.get(file).replace('export const ', 'const ') + '\nreturn __webpack_modules__})()', context);
+    return id => {
+      const exports = {}, require = () => ({});
+      require.d = (target, fields) => { for (const [name, get] of Object.entries(fields)) Object.defineProperty(target, name, { get }); };
+      modules[id]({}, exports, require);
+      return exports;
+    };
+  };
+  const workspace = load('sidebar.js')('RSO8').workspace;
+  assert.equal(typeof workspace.filterResult, 'function');
+  assert.equal(load('data.js')('PVhA').workspace, workspace);
 });

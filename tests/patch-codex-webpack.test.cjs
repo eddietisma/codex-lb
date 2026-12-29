@@ -78,6 +78,9 @@ const shortExportUsageFixture = scopedUsageFixture
   .replaceAll('(0,bindings.WT)(', 'bindings.W(')
   .replace('threads.qX', 'threads.n9');
 
+// 26.1218 renumbered the webpack modules without changing these layouts.
+const renumberedUsageFixture = shortExportUsageFixture
+  .replaceAll('"fo2r"', '"KQsa"').replaceAll('"OWtl"', '"K9HU"').replaceAll('"Sd8U"', '"acXn"').replaceAll('"a6kU"', '"nbh6"');
 function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost = 'local', thread = 'existing' }, fixture = usageFixture) {
   const { output } = transformWebpackUsage(new Map([['usage.js', fixture]]));
   const modules = vm.runInNewContext(output.get('usage.js').replace('export const ', 'const ') + '\n;__webpack_modules__');
@@ -85,22 +88,27 @@ function usageEntrypoints({ provider, configuredProvider = 'openai', targetHost 
   const bind = (read, input) => () => read(input);
   const read = atom => atom();
   const route = { resolve: () => thread };
+  const scopedHooks = { ...hooks, _: hooks._U, g: hooks.gh };
   const imports = {
     qmMi: hooks,
     Q840: hooks,
-    fo2r: { ...hooks, _: hooks._U, g: hooks.gh },
+    fo2r: scopedHooks,
+    KQsa: scopedHooks,
     bindings: { WT: bind, W: bind },
     store: { L7: read, L: read },
     react: { use: () => null },
     route,
     Sd8U: route,
+    acXn: route,
     OWtl: { u: 'root' },
+    K9HU: { u: 'root' },
     target: { targetAtom: () => ({ cwd: '/repo', hostId: targetHost }) },
     config: { configAtom: () => ({ data: { model_provider: configuredProvider } }) },
     provider: { threadProvider: typeof provider === 'function' ? provider : () => provider },
     metadata: { JN: () => '/repo', SG: () => null },
     threads: { qX: () => 'local', n9: () => 'local' },
     a6kU: { o: () => 'reserve-limit,usage-limit' },
+    nbh6: { o: () => 'reserve-limit,usage-limit' },
   };
   const load = id => {
     const exports = {};
@@ -147,6 +155,7 @@ test('the 26.1120 composer uses its own thread rather than the active route for 
 
 for (const [layout, fixture] of [
   ['thread-key', threadKeyUsageFixture], ['scoped reads', scopedUsageFixture], ['short exports', shortExportUsageFixture],
+  ['renumbered modules', renumberedUsageFixture],
 ]) {
   test(`${layout}: composer and fallback use their own thread, while standalone banners follow the route`, () => {
     const ui = usageEntrypoints({
@@ -202,7 +211,7 @@ function entrypoints(code, permissions, adjusted) {
   };
   const modules = vm.runInNewContext(code.replaceAll('export const ', 'const ') + '\n;__webpack_modules__');
   const exports = {};
-  (modules.eYlV ?? modules.A8df)({}, exports, name => imports[name]);
+  (modules.eYlV ?? modules.A8df ?? modules.efTH)({}, exports, name => imports[name]);
   return exports;
 }
 
@@ -218,22 +227,26 @@ test('webpack delegated permissions use canonical server state and preserve the 
 });
 
 test('new delegated resolver preserves reviewer state and verifies the owning server when UI state is missing', async () => {
-  const updated = source.replace('eYlV(e,t,n)', 'A8df(e,t,n)')
+  const shortExports = source.replace('eYlV(e,t,n)', 'A8df(e,t,n)')
     .replace('(0,u.V)(', 'u.V(').replace('(0,i.JXB)(', 'i.uL(')
     .replace('p.Qk', 'p.u').replace('p.we', 'p.d').replace('p.JN', 'p.t').replace('p.h2', 'p.uw')
     .replace('(0,b.o)(', 'b.o(').replace('(0,i.weu)(', 'i.fD(')
     .replace('agentMode:c,permissions:d', 'agentMode:c,reviewer:e.get(p.Yq,o)??d.approvalsReviewer,next:e.get(p.uw,o),permissions:d')
     .replace('return {sourcePermissionSelection:J(e,t,n,r)}', 'let q=J(e,t,n,r,a);return {sourcePermissionSelection:q}')
     .replace('async function worktree(e,t,n,r)', 'async function worktree(e,t,n,r,a)');
-  const { output } = transformed(new Map([['fixture.js', updated]]));
-  const permissions = { mode: 'auto', approvalsReviewer: 'user' };
-  const entry = entrypoints(output.get('fixture.js'), permissions);
-  const scope = { get: atom => atom === 'extra' ? 'next' : null };
-  const result = (await entry.worktree(scope, 'source', 'local')).sourcePermissionSelection;
-  assert.equal(result.permissions, permissions);
-  assert.equal(result.reviewer, 'user');
-  assert.equal(result.next, 'next');
-  assert.equal((await entry.local(scope, 'source', 'remote')).sourcePermissionSelection, null);
+  // 26.1218 renamed the module and prefixed the resolver with a compiler directive.
+  const renumbered = shortExports.replace('A8df(e,t,n)', 'efTH(e,t,n)').replace('function J(e,t,n,r,a){', 'function J(e,t,n,r,a){"use owl ic1:12sss";');
+  for (const updated of [shortExports, renumbered]) {
+    const { output } = transformed(new Map([['fixture.js', updated]]));
+    const permissions = { mode: 'auto', approvalsReviewer: 'user' };
+    const entry = entrypoints(output.get('fixture.js'), permissions);
+    const scope = { get: atom => atom === 'extra' ? 'next' : null };
+    const result = (await entry.worktree(scope, 'source', 'local')).sourcePermissionSelection;
+    assert.equal(result.permissions, permissions);
+    assert.equal(result.reviewer, 'user');
+    assert.equal(result.next, 'next');
+    assert.equal((await entry.local(scope, 'source', 'remote')).sourcePermissionSelection, null);
+  }
 });
 
 test('webpack duplicate chunks are all patched and changed resolver layouts fail', () => {
