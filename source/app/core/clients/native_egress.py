@@ -912,7 +912,7 @@ class SubprocessNativeEgressClient:
             "method": request.method,
             "url": request.url,
             "headers": list(request.headers.items()),
-            "body": base64.b64encode(request.body).decode("ascii") if request.body is not None else None,
+            "body": request.body,
             "timeout_ms": (
                 max(1, round(request.timeout_seconds * 1000)) if request.timeout_seconds is not None else None
             ),
@@ -1187,13 +1187,20 @@ class SubprocessNativeEgressClient:
                 stdin = process.stdin
                 if stdin is None:
                     raise NativeEgressTransportError("native helper stdin is unavailable")
-                # Large HTTP replays expand to base64 on the pipe. Extend only
-                # their write, after the normal shared-lock deadline has held.
                 body = command.get("body")
-                if command.get("type") == "request" and isinstance(body, str) and len(body) > _LARGE_HTTP_COMMAND_BYTES:
-                    seconds = min(_MAX_HTTP_WRITE_SECONDS, len(body) / _HTTP_COMMAND_BYTES_PER_SECOND)
-                    deadline.reschedule(asyncio.get_running_loop().time() + seconds)
-                encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+                if command.get("type") == "request" and isinstance(body, bytes):
+                    # Keep the shared-lock deadline and scale only the write
+                    # budget using the base64 size on the pipe.
+                    body_size = ((len(body) + 2) // 3) * 4
+                    if body_size > _LARGE_HTTP_COMMAND_BYTES:
+                        seconds = min(_MAX_HTTP_WRITE_SECONDS, body_size / _HTTP_COMMAND_BYTES_PER_SECOND)
+                        deadline.reschedule(asyncio.get_running_loop().time() + seconds)
+                    metadata = {key: value for key, value in command.items() if key != "body"}
+                    prefix = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+                    # The standard base64 alphabet is safe inside a JSON string.
+                    encoded = b"".join((prefix[:-1], b',"body":"', base64.b64encode(body), b'"}\n'))
+                else:
+                    encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
                 write_started = True
                 stdin.write(encoded)
                 await stdin.drain()

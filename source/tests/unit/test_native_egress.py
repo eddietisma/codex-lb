@@ -129,7 +129,7 @@ async def test_subprocess_native_egress_reuses_process_and_streams_response(tmp_
         method="POST",
         url="https://example.test/codex/one",
         headers={"accept": "text/event-stream"},
-        body=b"request-body",
+        body=b"request-body\x00\xff",
     )
 
     first = await client.request(request)
@@ -138,7 +138,7 @@ async def test_subprocess_native_egress_reuses_process_and_streams_response(tmp_
     assert first.http_version == "HTTP/2.0"
     assert first.raw_headers == (("content-type", "text/event-stream"),)
     assert first.headers["Content-Type"] == "text/event-stream"
-    assert await first.read() == b"one:request-body"
+    assert await first.read() == b"one:request-body\x00\xff"
 
     second = await client.request(
         NativeEgressRequest(
@@ -1843,7 +1843,7 @@ async def test_large_http_command_extends_only_the_write_deadline(tmp_path, monk
     client = SubprocessNativeEgressClient(tmp_path / "unused")
     process = Mock(returncode=None)
     client._process = process
-    command = {"type": "request", "body": "A" * 2048}
+    command = {"type": "request", "body": b"A" * 1536}
     monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.02)
     monkeypatch.setattr(native_egress_module, "_LARGE_HTTP_COMMAND_BYTES", 1024)
     monkeypatch.setattr(native_egress_module, "_HTTP_COMMAND_BYTES_PER_SECOND", 4096)
@@ -1859,9 +1859,10 @@ async def test_large_http_command_extends_only_the_write_deadline(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "kind,size", [("request", 1024), ("request", 2048), ("cancel", 2048), ("websocket_send_text", 2048)]
+    "kind,body",
+    [("request", b"A" * 768), ("request", b"A" * 1536), ("cancel", "A" * 2048), ("websocket_send_text", "A" * 2048)],
 )
-async def test_native_dispatch_keeps_a_bounded_drain(tmp_path, monkeypatch, kind, size):
+async def test_native_dispatch_keeps_a_bounded_drain(tmp_path, monkeypatch, kind, body):
     client = SubprocessNativeEgressClient(tmp_path / "unused")
     process = Mock(returncode=None)
     client._process = process
@@ -1872,7 +1873,7 @@ async def test_native_dispatch_keeps_a_bounded_drain(tmp_path, monkeypatch, kind
     monkeypatch.setattr(native_egress_module, "_MAX_HTTP_WRITE_SECONDS", 0.04)
     with pytest.raises(NativeEgressTransportError) as error:
         await asyncio.wait_for(
-            client._send_command(process, client._generation, {"type": kind, "body": "A" * size}), timeout=0.25
+            client._send_command(process, client._generation, {"type": kind, "body": body}), timeout=0.25
         )
     assert error.value.is_dispatch_timeout and not error.value.retryable_same_contract
     process.kill.assert_called_once()
