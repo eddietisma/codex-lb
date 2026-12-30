@@ -7,7 +7,8 @@ from app.core.types import JsonValue
 
 
 def is_json_mapping(value: object) -> TypeGuard[Mapping[str, JsonValue]]:
-    return isinstance(value, Mapping)
+    # JSON decoders produce dicts, including the WebSocket parser's dict subclass.
+    return isinstance(value, dict) or isinstance(value, Mapping)
 
 
 def is_json_dict(value: object) -> TypeGuard[dict[str, JsonValue]]:
