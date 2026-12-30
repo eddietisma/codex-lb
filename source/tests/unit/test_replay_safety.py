@@ -1401,6 +1401,7 @@ def test_tool_role_normalization_omits_non_string_id_outbound_while_preserving_r
             "instructions": "",
             "input": [
                 {"role": "user", "content": "first question"},
+                None,
                 stored_call,
                 {"role": "tool", "tool_call_id": "c", "content": "ok", "id": raw_id},
             ],

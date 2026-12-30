@@ -132,11 +132,12 @@ def validate_passthrough_depth(value: object, *, limit: int = PASSTHROUGH_MAX_DE
         depth += 1
         if depth > limit:
             raise ValueError(f"nesting exceeds {limit} levels")
-        next_frontier: list[object] = []
-        for node in frontier:
-            children: Iterable[object] = node.values() if isinstance(node, dict) else cast(list[object], node)
-            next_frontier.extend([child for child in children if isinstance(child, _JSON_CONTAINER_TYPES)])
-        frontier = next_frontier
+        frontier = [
+            child
+            for node in frontier
+            for child in (node.values() if isinstance(node, dict) else cast(list[object], node))
+            if isinstance(child, _JSON_CONTAINER_TYPES)
+        ]
 
 
 def validate_tool_types(tools: list[JsonValue], *, allow_builtin_tools: bool = False) -> list[JsonValue]:
@@ -161,13 +162,6 @@ def validate_tool_types(tools: list[JsonValue], *, allow_builtin_tools: bool = F
                 raise ValueError(f"Unsupported tool type: {tool_type}")
         normalized_tools.append(tool)
     return normalized_tools
-
-
-def _is_input_file_with_id(item: Mapping[str, JsonValue]) -> bool:
-    if item.get("type") != "input_file":
-        return False
-    file_id = item.get("file_id")
-    return isinstance(file_id, str) and bool(file_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,13 +205,15 @@ def extract_input_file_ids(input_value: JsonValue) -> set[str]:
     def collect_part(part: JsonValue) -> None:
         if not is_json_mapping(part):
             return
-        if _is_input_file_with_id(part):
+        part_type = part.get("type")
+        if part_type == "input_file":
             file_id = part.get("file_id")
-            if isinstance(file_id, str) and file_id:
-                file_ids.add(file_id)
-        image_file_id = _input_image_file_reference(part)
-        if image_file_id is not None:
-            file_ids.add(image_file_id)
+        elif part_type == "input_image":
+            file_id = _input_image_file_reference(part)
+        else:
+            return
+        if isinstance(file_id, str) and file_id:
+            file_ids.add(file_id)
 
     for item in input_value:
         if not is_json_mapping(item):
@@ -322,16 +318,11 @@ def _extract_non_string_tool_output_ids(input_items: list[JsonValue]) -> dict[in
     raw_ids: dict[int, JsonValue] = {}
     sanitized_index = 0
     for item in input_items:
-        item_mapping = _json_mapping_or_none(item)
-        if item_mapping is not None and _is_preserved_non_message_directive(item_mapping):
-            sanitized_index += 1
+        # Match the sanitizer's null-item removal when recording raw positions.
+        if item is None:
             continue
-        sanitized_item = _sanitize_interleaved_reasoning_input_item(item)
-        if sanitized_item is None:
-            continue
-        sanitized_mapping = _json_mapping_or_none(sanitized_item)
-        if sanitized_mapping is not None and sanitized_mapping.get("role") == "tool" and "id" in sanitized_mapping:
-            item_id = sanitized_mapping["id"]
+        if is_json_mapping(item) and item.get("role") == "tool" and "id" in item:
+            item_id = item["id"]
             if not isinstance(item_id, str):
                 raw_ids[sanitized_index] = item_id
         sanitized_index += 1
@@ -341,17 +332,13 @@ def _extract_non_string_tool_output_ids(input_items: list[JsonValue]) -> dict[in
 def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     sanitized_input: list[JsonValue] = []
     for item in input_items:
-        item_mapping = _json_mapping_or_none(item)
-        if item_mapping is not None and _is_preserved_non_message_directive(item_mapping):
-            # Preserved directives are forwarded unchanged; the interleaved
-            # reasoning sanitizer targets assistant-message echo fields and
-            # must not strip keys such as tool_calls or reasoning_content
-            # from a typed directive.
+        if item is None:
+            continue
+        # Keep typed directives intact, including their tool and reasoning fields.
+        if not is_json_mapping(item) or _is_preserved_non_message_directive(item):
             sanitized_input.append(item)
             continue
         sanitized_item = _sanitize_interleaved_reasoning_input_item(item)
-        if sanitized_item is None:
-            continue
         sanitized_input.append(_normalize_role_input_item(sanitized_item))
     return sanitized_input
 
@@ -521,13 +508,9 @@ def _responses_instruction_content_text(content: JsonValue) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _sanitize_interleaved_reasoning_input_item(item: JsonValue) -> JsonValue | None:
-    item_mapping = _json_mapping_or_none(item)
-    if item_mapping is None:
-        return item
-
+def _sanitize_interleaved_reasoning_input_item(item: Mapping[str, JsonValue]) -> MutableJsonObject:
     sanitized_item: MutableJsonObject = {}
-    for key, value in item_mapping.items():
+    for key, value in item.items():
         if key in _INTERLEAVED_REASONING_KEYS:
             continue
         if key == "content":
@@ -543,7 +526,7 @@ def _sanitize_interleaved_reasoning_input_item(item: JsonValue) -> JsonValue | N
 def _sanitize_interleaved_reasoning_content(content: JsonValue) -> JsonValue | None:
     if is_json_list(content):
         sanitized_parts: list[JsonValue] = []
-        for part in _json_parts(content):
+        for part in content:
             sanitized_part = _sanitize_interleaved_reasoning_content_part(part)
             if sanitized_part is None:
                 continue
@@ -565,20 +548,18 @@ def _sanitize_interleaved_reasoning_content_part(part: JsonValue) -> JsonValue |
         return None
 
     sanitized_part = dict(part_mapping)
-    for key in _INTERLEAVED_REASONING_KEYS:
-        sanitized_part.pop(key, None)
+    if not _INTERLEAVED_REASONING_KEYS.isdisjoint(sanitized_part):
+        for key in _INTERLEAVED_REASONING_KEYS:
+            sanitized_part.pop(key, None)
     return sanitized_part
 
 
-def _normalize_role_input_item(value: JsonValue) -> JsonValue:
-    value_mapping = _json_mapping_or_none(value)
-    if value_mapping is None:
-        return value
-    role = value_mapping.get("role")
+def _normalize_role_input_item(value: Mapping[str, JsonValue]) -> JsonValue:
+    role = value.get("role")
     if role == "assistant":
-        return _normalize_assistant_input_item(value_mapping)
+        return _normalize_assistant_input_item(value)
     if role == "tool":
-        return _normalize_tool_input_item(value_mapping)
+        return _normalize_tool_input_item(value)
     return value
 
 
