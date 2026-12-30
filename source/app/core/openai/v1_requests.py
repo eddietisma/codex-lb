@@ -4,6 +4,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -13,6 +14,7 @@ from app.core.openai.message_coercion import coerce_messages
 from app.core.openai.requests import (
     PassthroughJsonList,
     PassthroughJsonValue,
+    PlainTextInput,
     ResponsesCompactRequest,
     ResponsesReasoning,
     ResponsesRequest,
@@ -56,7 +58,10 @@ class V1ResponsesRequest(BaseModel):
 
     @field_validator("input")
     @classmethod
-    def _validate_input_type(cls, value: JsonValue | None) -> JsonValue | None:
+    def _validate_input_type(cls, value: JsonValue | None, info: ValidationInfo) -> JsonValue | None:
+        text_input = info.context
+        if isinstance(text_input, PlainTextInput) and value is text_input.source:
+            return value
         if value is None:
             return value
         if isinstance(value, str):
@@ -93,7 +98,7 @@ class V1ResponsesRequest(BaseModel):
             raise ValueError("Provide either 'conversation' or 'previous_response_id', not both.")
         return self
 
-    def to_responses_request(self) -> ResponsesRequest:
+    def to_responses_request(self, *, text_input: PlainTextInput | None = None) -> ResponsesRequest:
         # The passthrough fields are already plain JSON (validated for shape
         # by the field validators above), so attach them directly instead of
         # deep-copying them through ``model_dump``.
@@ -125,7 +130,7 @@ class V1ResponsesRequest(BaseModel):
             data["input"] = input_text
         else:
             data["input"] = input_items
-        return ResponsesRequest.model_validate(data)
+        return ResponsesRequest.model_validate(data, context=text_input)
 
 
 class V1ResponsesCompactRequest(BaseModel):

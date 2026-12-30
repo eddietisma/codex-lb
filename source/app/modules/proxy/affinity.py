@@ -539,9 +539,11 @@ def _thread_codex_session_affinity(
 def _request_allows_bare_session_cap_spillover(
     payload: ResponsesRequest | ResponsesCompactRequest,
 ) -> bool:
+    has_plain_text_input = False
     if isinstance(payload, ResponsesRequest):
         previous_response_id = payload.previous_response_id
         conversation = payload.conversation
+        has_plain_text_input = payload.plain_text_input is not None
     else:
         extra = payload.model_extra or {}
         previous_response_id = extra.get("previous_response_id")
@@ -553,7 +555,7 @@ def _request_allows_bare_session_cap_spillover(
         or (isinstance(previous_response_id, str) and bool(previous_response_id.strip()))
         or (conversation is not None and not isinstance(conversation, str))
         or (isinstance(conversation, str) and bool(conversation.strip()))
-        or extract_input_file_ids(payload.input)
+        or (not has_plain_text_input and extract_input_file_ids(payload.input))
     )
 
 

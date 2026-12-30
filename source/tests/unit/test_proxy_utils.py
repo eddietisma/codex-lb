@@ -32529,6 +32529,61 @@ async def test_connect_proxy_websocket_maps_handshake_budget_exhaustion_to_timeo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("openai_compat", [False, True])
+async def test_plain_text_websocket_preparation_matches_general_path(monkeypatch, openai_compat):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    reserve_usage = AsyncMock(return_value=None)
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    payload = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "instructions": "Follow each message.",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": 'Å "hej"\n'}]},
+            {"content": [{"text": "\U0001f9ed \t\x7f", "type": "input_text"}], "role": "user"},
+        ],
+        "client_metadata": {"note": "ordning å"},
+        "service_tier": "fast",
+    }
+
+    encode_frame = openai_requests_module.PlainTextInput.encode_frame
+    encoded = []
+
+    def record_encoded(text_input, frame):
+        result = encode_frame(text_input, frame)
+        encoded.append(result)
+        return result
+
+    monkeypatch.setattr(openai_requests_module.PlainTextInput, "encode_frame", record_encoded)
+
+    async def prepare():
+        return await service._prepare_websocket_response_create_request(
+            deepcopy(payload),
+            headers={"session_id": "text-only"},
+            codex_session_affinity=True,
+            openai_cache_affinity=openai_compat,
+            sticky_threads_enabled=False,
+            openai_cache_affinity_max_age_seconds=300,
+            api_key=None,
+        )
+
+    fast = await prepare()
+    fast_reservation = reserve_usage.await_args
+    monkeypatch.setattr(openai_requests_module.PlainTextInput, "prepare", staticmethod(lambda _input: None))
+    general = await prepare()
+
+    assert encoded == [(general.text_data, general.request_state.input_full_fingerprint)]
+    assert fast.text_data == general.text_data
+    assert fast.request_state.input_full_fingerprint == general.request_state.input_full_fingerprint
+    assert fast.request_state.request_usage_budget == general.request_state.request_usage_budget
+    assert (
+        fast.request_state.fresh_upstream_request_is_retry_safe
+        == general.request_state.fresh_upstream_request_is_retry_safe
+    )
+    assert reserve_usage.await_args == fast_reservation
+
+
+@pytest.mark.asyncio
 async def test_prepare_websocket_response_create_request_normalizes_payload_and_reserves_forwarded_tier(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))

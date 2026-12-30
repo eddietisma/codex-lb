@@ -15,6 +15,7 @@ from app.core.openai.requests import (
     _ESTIMATED_CHARS_PER_TOKEN,
     _MAX_COMPACT_UPSTREAM_ESTIMATED_TOKENS,
     _UNSUPPORTED_UPSTREAM_FIELDS,
+    PlainTextInput,
     ResponsesCompactRequest,
     ResponsesRequest,
     ResponsesTextControls,
@@ -44,6 +45,22 @@ def test_responses_requires_instructions():
 def test_responses_requires_input():
     with pytest.raises(ValidationError):
         ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi"})
+
+
+def test_plain_text_input_proof_does_not_follow_replaced_input():
+    text_items: list[JsonValue] = [{"role": "user", "content": [{"type": "input_text", "text": "Hi"}]}]
+    prepared = PlainTextInput.prepare(text_items)
+    assert prepared is not None
+    request = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "", "input": text_items}, context=prepared
+    )
+    assert request.plain_text_input is prepared
+    assert request.to_payload()["input"] is not request.input
+
+    replacement: list[JsonValue] = [{"type": "input_file", "file_id": "file_owner"}]
+    rewritten = request.model_copy(update={"input": replacement})
+    assert rewritten.plain_text_input is None
+    assert extract_input_file_ids(rewritten.to_payload(reuse_prepared_text=True)["input"]) == {"file_owner"}
 
 
 def test_store_true_is_coerced_to_false():

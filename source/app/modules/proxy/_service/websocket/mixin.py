@@ -92,6 +92,7 @@ from app.core.openai.parsing import (
     parse_sse_event_payload,
 )
 from app.core.openai.requests import (
+    PlainTextInput,
     ResponsesRequest,
 )
 from app.core.resilience.network_recovery import (
@@ -3757,10 +3758,13 @@ class _WebSocketMixin:
             header_values=capability_header_values,
             client_metadata_values=_websocket_capability_metadata_values(payload),
         )
-        validate_top_level_compaction_trigger_input_shape(payload)
+        text_input = PlainTextInput.prepare(payload.get("input"))
+        if text_input is None:
+            validate_top_level_compaction_trigger_input_shape(payload)
         responses_payload = normalize_responses_request_payload(
             payload,
             openai_compat=openai_cache_affinity,
+            text_input=text_input,
         )
         # The client's raw model, captured before enforcement normalizes
         # aliases (``gpt-5-high`` -> ``gpt-5``). The source-ownership guards
@@ -3797,7 +3801,9 @@ class _WebSocketMixin:
             source_route_excluded = False
         # Metadata and the additional_tools marker are all this step reads.
         metadata_payload = responses_payload.model_dump(mode="json", include={"client_metadata"}, exclude_none=True)
-        metadata_payload["input"] = responses_payload.input
+        text_input = responses_payload.plain_text_input
+        if text_input is None:
+            metadata_payload["input"] = responses_payload.input
         if "client_metadata" in metadata_payload:
             metadata_payload["client_metadata"] = strip_capability_metadata(metadata_payload["client_metadata"])
         body_uses_responses_lite = _payload_uses_responses_lite(metadata_payload)
@@ -3829,15 +3835,21 @@ class _WebSocketMixin:
         client_previous_response_id = responses_payload.previous_response_id
         if responses_payload.previous_response_id is not None and isinstance(responses_payload.input, list):
             previous_response_input_items = cast(list[JsonValue], responses_payload.input)
-            client_full_resend_input_items = _sanitize_websocket_previous_response_input_items(
+            client_full_resend_input_items = (
                 previous_response_input_items
+                if text_input is not None
+                else _sanitize_websocket_previous_response_input_items(previous_response_input_items)
             )
             client_full_resend_retry_safe = _websocket_client_previous_response_full_resend_is_retry_safe(
                 previous_response_id=responses_payload.previous_response_id,
                 input_value=responses_payload.input,
                 continuity_state=continuity_state,
             )
-            trimmed_input_items = _trim_websocket_previous_response_input_items(previous_response_input_items)
+            trimmed_input_items = (
+                previous_response_input_items
+                if text_input is not None
+                else _trim_websocket_previous_response_input_items(previous_response_input_items)
+            )
             if trimmed_input_items != previous_response_input_items:
                 previous_response_trimmed_input_count = len(previous_response_input_items)
                 previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
@@ -3986,7 +3998,7 @@ class _WebSocketMixin:
                 selected_source = None
             if selected_source is not None and source_model_is_priced(selected_source[0], selected_source[1]):
                 request_model_priced = True
-        upstream_payload_base = responses_payload.to_payload()
+        upstream_payload_base = responses_payload.to_payload(reuse_prepared_text=True)
         request_usage_budget = estimate_api_key_request_usage(responses_payload, upstream_payload=upstream_payload_base)
         reserve_kwargs: dict[str, Any] = {
             "request_model": responses_payload.model,

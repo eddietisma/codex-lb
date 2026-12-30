@@ -14,6 +14,7 @@ from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_enforcement import parse_model_enforcement, resolve_enforced_model
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value, get_model_registry
 from app.core.openai.requests import (
+    PlainTextInput,
     ResponsesCompactRequest,
     ResponsesReasoning,
     ResponsesRequest,
@@ -231,7 +232,7 @@ def _client_reasoning_effort_from_provider_aliases(
 def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Cache the last explicit configuration update effort on ``payload`` before input trimming."""
     update_effort = payload._codex_lb_configuration_update_effort
-    if update_effort is None:
+    if update_effort is None and not (isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None):
         # Owner-forwarded requests are reparsed without private policy state.
         update_efforts = _client_configuration_update_efforts(payload.input)
         if update_efforts:
@@ -350,14 +351,19 @@ def apply_api_key_enforcement(
     equal the enforced value (including after ``fast`` canonicalizes to
     ``priority``).
     """
+    has_plain_text_input = isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None
     context_identity = context_dispatch_identity_for_request(payload) if isinstance(payload, ResponsesRequest) else None
     try:
-        expanded_input = expand_history_input(
-            payload.input,
-            (payload.model_extra or {}).get("client_metadata"),
-            api_key,
-            trusted=payload._codex_lb_context_ciphertexts,
-            allow_cross_session=context_identity is not None and context_identity.enabled,
+        expanded_input = (
+            payload.input
+            if has_plain_text_input
+            else expand_history_input(
+                payload.input,
+                (payload.model_extra or {}).get("client_metadata"),
+                api_key,
+                trusted=payload._codex_lb_context_ciphertexts,
+                allow_cross_session=context_identity is not None and context_identity.enabled,
+            )
         )
     except ProxyResponseError as exc:
         error = ProxyUpstreamError(
@@ -376,7 +382,7 @@ def apply_api_key_enforcement(
         # without shifting top-level items, so preserve replay-safety tracking.
         payload._codex_lb_raw_tool_output_input_ref = expanded_input
     payload.input = expanded_input
-    update_efforts = _client_configuration_update_efforts(payload.input)
+    update_efforts = [] if has_plain_text_input else _client_configuration_update_efforts(payload.input)
     update_effort = update_efforts[-1] if update_efforts else None
     request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)
     client_reasoning_effort = payload._codex_lb_client_reasoning_effort or update_effort or request_reasoning_effort
@@ -1013,7 +1019,11 @@ def normalize_unsupported_reasoning_effort(
     The reported value is the post-enforcement effort rather than the client's
     original, so restoring it cannot resurrect an effort an API key overrode.
     """
-    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.input)
+    normalized_input = (
+        None
+        if isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None
+        else normalize_configuration_update_wire_reasoning_efforts(payload.input)
+    )
     if normalized_input is not None:
         if isinstance(payload, ResponsesRequest):
             raw_ref_is_current = payload.input is payload._codex_lb_raw_tool_output_input_ref
@@ -1175,11 +1185,14 @@ def normalize_responses_request_payload(
     payload: dict[str, JsonValue],
     *,
     openai_compat: bool,
+    text_input: PlainTextInput | None = None,
 ) -> ResponsesRequest:
     if openai_compat:
-        responses = V1ResponsesRequest.model_validate(payload).to_responses_request()
+        responses = V1ResponsesRequest.model_validate(payload, context=text_input).to_responses_request(
+            text_input=text_input
+        )
     else:
-        responses = ResponsesRequest.model_validate(payload)
+        responses = ResponsesRequest.model_validate(payload, context=text_input)
     enforce_strict_text_format(responses)
     enforce_strict_function_tools_format(responses.tools)
     return responses
@@ -1254,6 +1267,8 @@ def responses_source_route_excluded(
     Raises ``ClientPayloadError`` for a malformed compaction trigger, exactly
     like ``strip_terminal_compaction_trigger_input``.
     """
+    if payload.plain_text_input is not None:
+        return False
     if exclude_compaction and strip_terminal_compaction_trigger_input(payload) is not None:
         return True
     return bool(extract_input_file_ids(payload.input))

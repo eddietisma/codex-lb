@@ -76,7 +76,9 @@ def anchored_api_key_request_usage(budget: ApiKeyRequestUsageBudget | None) -> A
 def _estimate_request_input_tokens(payload: ApiKeyUsageEstimableRequest, upstream_payload: JsonObject) -> int | None:
     if _has_opaque_upstream_context(upstream_payload):
         return None
-    if _contains_opaque_input_reference(payload.input):
+    if not (isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None) and (
+        _contains_opaque_input_reference(payload.input)
+    ):
         return None
 
     data = _input_budget_payload(upstream_payload)

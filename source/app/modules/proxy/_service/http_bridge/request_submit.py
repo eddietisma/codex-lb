@@ -1554,7 +1554,8 @@ class _HTTPBridgeRequestSubmitMixin:
         deduped_replayed_input_count: int | None = None
         deduped_replayed_input_fingerprint: str | None = None
         deduped_replayed_tool_call_count = 0
-        if payload.previous_response_id is not None and isinstance(payload.input, list):
+        text_input = payload.plain_text_input
+        if text_input is None and payload.previous_response_id is not None and isinstance(payload.input, list):
             replayed_input_items = cast(list[JsonValue], payload.input)
             deduped_input_items, deduped_replayed_tool_call_count = dedupe_replayed_side_effect_input_items(
                 replayed_input_items,
@@ -1576,15 +1577,18 @@ class _HTTPBridgeRequestSubmitMixin:
         # Shallow copy: every mutation below rebinds top-level keys only, so
         # ``upstream_payload_base`` stays the pristine dump for the budget.
         upstream_payload = dict(upstream_payload_base)
-        normalize_configuration_update_wire_reasoning_efforts_in_payload(upstream_payload)
+        if text_input is not None and upstream_payload.get("input") is not text_input.items:
+            text_input = None
+        if text_input is None:
+            normalize_configuration_update_wire_reasoning_efforts_in_payload(upstream_payload)
         upstream_payload.pop("stream", None)
         upstream_payload.pop("background", None)
         if include_type_field:
             upstream_payload["type"] = "response.create"
         if client_metadata:
             upstream_payload["client_metadata"] = client_metadata
-        is_responses_lite = _payload_uses_responses_lite(
-            upstream_payload
+        is_responses_lite = (
+            text_input is None and _payload_uses_responses_lite(upstream_payload)
         ) or _payload_has_responses_lite_websocket_marker(upstream_payload)
         legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
         if is_responses_lite:
@@ -1599,11 +1603,14 @@ class _HTTPBridgeRequestSubmitMixin:
         forwarded_service_tier = _normalize_service_tier_value(upstream_payload.get("service_tier"))
         input_item_count = 0
         input_full_fingerprint: str | None = None
+        prepared_text: str | None = None
         payload_input = payload.input
         if isinstance(payload_input, list):
             payload_input_list = cast(list[JsonValue], payload_input)
             input_item_count = len(payload_input_list)
-            if input_item_count > 0:
+            if text_input is not None:
+                prepared_text, input_full_fingerprint = text_input.encode_frame(upstream_payload)
+            elif input_item_count > 0:
                 input_full_fingerprint = _fingerprint_input_items(payload_input_list)
 
         resolved_request_id = request_id or f"ws_{uuid4().hex}"
@@ -1679,7 +1686,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 deduped_replayed_tool_call_count,
                 payload.previous_response_id,
             )
-        text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
+        text_data = prepared_text or json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
         payload_size = len(text_data)
         # Inline-image bridge requests carry the whole-frame budget on the
         # request state (the 64 MiB complete-frame cap of the default-on

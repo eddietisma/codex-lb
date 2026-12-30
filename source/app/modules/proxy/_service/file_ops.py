@@ -247,6 +247,8 @@ class _FileOpsMixin:
         proxy = cast(_FileOpsServiceProtocol, self)
         del headers
 
+        if isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None:
+            return None
         input_value = payload.input
         if trim_compact_input and isinstance(payload, ResponsesCompactRequest):
             input_value = payload.to_payload().get("input")
@@ -310,6 +312,8 @@ class _FileOpsMixin:
         )
 
     def _raise_for_unsupported_input_image_references(self, payload: _ResponsesPayloadT) -> None:
+        if isinstance(payload, ResponsesRequest) and payload.plain_text_input is not None:
+            return
         references = extract_input_image_file_references(payload.input)
         if not references:
             return

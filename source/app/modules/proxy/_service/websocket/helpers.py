@@ -923,8 +923,6 @@ def _websocket_client_previous_response_full_resend_is_retry_safe(
     input_items = cast(list[JsonValue], input_value)
     if len(input_items) <= 1:
         return False
-    if not _websocket_input_items_are_self_contained_fresh_replay(input_items):
-        return False
     # Only a client input proven to restate the stored context of the anchor
     # this connection completed may be replayed without the anchor. Codex sends
     # ``previous_response_id`` with only the incremental delta, so an anchor the
@@ -944,6 +942,8 @@ def _websocket_client_previous_response_full_resend_is_retry_safe(
             and continuity_state.last_completed_input_prefix_fingerprint is None
         )
     ):
+        return False
+    if not _websocket_input_items_are_self_contained_fresh_replay(input_items):
         return False
     return _facade()._input_prefix_matches_stored_context(
         input_value,

@@ -5,6 +5,8 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import permutations
+from json.encoder import encode_basestring_ascii
 from typing import Any, cast
 
 from pydantic import (
@@ -15,6 +17,7 @@ from pydantic import (
     PrivateAttr,
     SerializeAsAny,
     SkipValidation,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -695,6 +698,99 @@ class ResponsesTextControls(BaseModel):
     format: ResponsesTextFormat | None = None
 
 
+_TEXT_MESSAGE_FIELDS = {
+    "type": '"type":"message"',
+    "role": '"role":"user"',
+    "content": '"content":[%s]',
+}
+_TEXT_MESSAGE_FORMATS = {
+    order: "{" + ",".join(_TEXT_MESSAGE_FIELDS[key] for key in order) + "}"
+    for fields in (("role", "content"), ("type", "role", "content"))
+    for order in permutations(fields)
+}
+_TEXT_MESSAGE_AFFIXES = {
+    (order, type_first): (message_format % part_format).partition("%s")
+    for order, message_format in _TEXT_MESSAGE_FORMATS.items()
+    for type_first, part_format in (
+        (True, '{"type":"input_text","text":%s}'),
+        (False, '{"text":%s,"type":"input_text"}'),
+    )
+}
+_TEXT_CANONICAL_AFFIXES = {
+    has_type: (prefix.encode("ascii"), ("," + prefix).encode("ascii"), suffix.encode("ascii"))
+    for has_type, order in ((False, ("content", "role")), (True, ("content", "role", "type")))
+    for prefix, _, suffix in [_TEXT_MESSAGE_AFFIXES[(order, False)]]
+}
+type _PlainTextPart = tuple[str, tuple[str, str, str], tuple[bytes, bytes, bytes]]
+
+
+@dataclass(frozen=True, slots=True)
+class PlainTextInput:
+    """Owned, validated user messages for a single native WebSocket preparation."""
+
+    source: list[JsonValue]
+    items: list[JsonValue]
+    parts: list[_PlainTextPart]
+
+    @classmethod
+    def prepare(cls, value: JsonValue) -> "PlainTextInput | None":
+        if not isinstance(value, list) or not value:
+            return None
+        items: list[JsonValue] = []
+        parts: list[_PlainTextPart] = []
+        for item in value:
+            if not isinstance(item, dict) or item.get("role") != "user":
+                return None
+            wire_order = tuple(item)
+            if wire_order not in _TEXT_MESSAGE_FORMATS or ("type" in item and item["type"] != "message"):
+                return None
+            content = item["content"]
+            if not isinstance(content, list) or len(content) != 1:
+                return None
+            part = content[0]
+            if not isinstance(part, dict) or len(part) != 2 or part.get("type") != "input_text":
+                return None
+            text = part.get("text")
+            if type(text) is not str or text.lstrip().startswith(_GOAL_CONTINUATION_CONTEXT_PREFIX):
+                return None
+
+            items.append({**item, "content": [dict(part)]})
+            parts.append(
+                (
+                    text,
+                    _TEXT_MESSAGE_AFFIXES[(wire_order, next(iter(part)) == "type")],
+                    _TEXT_CANONICAL_AFFIXES["type" in item],
+                )
+            )
+        return cls(value, items, parts)
+
+    def encode_frame(self, payload: Mapping[str, JsonValue]) -> tuple[str, str]:
+        wire = ["["]
+        canonical = hashlib.sha256(b"[")
+        for index, (text, (wire_prefix, _, wire_suffix), (first_prefix, next_prefix, canonical_suffix)) in enumerate(
+            self.parts
+        ):
+            encoded = encode_basestring_ascii(text)
+            wire.extend((wire_prefix, encoded, wire_suffix, ","))
+            canonical.update(next_prefix if index else first_prefix)
+            canonical.update(encoded.encode("ascii"))
+            canonical.update(canonical_suffix)
+        wire[-1] = "]"
+        canonical.update(b"]")
+        # Splice the input pieces into the final join so the large array is
+        # assembled only once. Other fields use the standard JSON encoder.
+        frame = ["{"]
+        for key, value in payload.items():
+            frame.extend((json.dumps(key), ":"))
+            if key == "input":
+                frame.extend(wire)
+            else:
+                frame.append(json.dumps(value, separators=(",", ":")))
+            frame.append(",")
+        frame[-1] = "}"
+        return "".join(frame), canonical.hexdigest()
+
+
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
@@ -708,6 +804,7 @@ class ResponsesRequest(BaseModel):
     _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
     _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
     _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
+    _codex_lb_plain_text_input: PlainTextInput | None = PrivateAttr(default=None)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -715,6 +812,7 @@ class ResponsesRequest(BaseModel):
         cls,
         data: Any,
         handler: ModelWrapValidatorHandler["ResponsesRequest"],
+        info: ValidationInfo,
     ) -> "ResponsesRequest":
         if isinstance(data, cls):
             request = handler(data)
@@ -727,6 +825,11 @@ class ResponsesRequest(BaseModel):
             ):
                 request._codex_lb_raw_tool_output_ids = dict(data._codex_lb_raw_tool_output_ids)
                 request._codex_lb_raw_tool_output_input_ref = request.input
+            return request
+        text_input = info.context
+        if isinstance(text_input, PlainTextInput) and isinstance(data, dict) and data.get("input") is text_input.source:
+            request = handler(data)
+            request._codex_lb_plain_text_input = text_input
             return request
         # Compact requests drop ``text`` before upstream, so only this request
         # type can carry JSON mode.
@@ -765,7 +868,10 @@ class ResponsesRequest(BaseModel):
 
     @field_validator("input")
     @classmethod
-    def _validate_input_type(cls, value: JsonValue) -> JsonValue:
+    def _validate_input_type(cls, value: JsonValue, info: ValidationInfo) -> JsonValue:
+        text_input = info.context
+        if isinstance(text_input, PlainTextInput) and value is text_input.source:
+            return text_input.items
         # ``input_file`` content items with a ``file_id`` are now allowed
         # and forwarded verbatim. They reference uploads registered via
         # ``POST /backend-api/files`` (see the file upload protocol),
@@ -860,10 +966,21 @@ class ResponsesRequest(BaseModel):
             payload.pop("tools", None)
         return payload
 
-    def to_payload(self) -> JsonObject:
-        payload = _strip_unsupported_fields(self.model_dump_for_forwarding())
+    def to_payload(self, *, reuse_prepared_text: bool = False) -> JsonObject:
+        text_input = self.plain_text_input if reuse_prepared_text else None
+        model = self if text_input is None else self.model_copy(update={"input": []})
+        payload = _strip_unsupported_fields(model.model_dump_for_forwarding())
         _normalize_compaction_trigger_singleton(payload)
+        if text_input is not None:
+            payload["input"] = text_input.items
         return payload
+
+    @property
+    def plain_text_input(self) -> PlainTextInput | None:
+        # Replay trimming and context expansion replace the input list. The
+        # proof applies only to the owned list created for this preparation.
+        text_input = self._codex_lb_plain_text_input
+        return text_input if text_input is not None and self.input is text_input.items else None
 
     def replay_safety_input(self) -> JsonValue:
         """Return ``input`` with raw non-string tool-role ``id`` evidence restored for replay guards."""
@@ -2017,7 +2134,7 @@ def responses_request_contains_goal_continuation_context(payload: ResponsesReque
         line.lstrip().startswith(_GOAL_CONTINUATION_CONTEXT_PREFIX) for line in instructions.splitlines()
     ):
         return True
-    return responses_input_contains_goal_continuation_context(payload.input)
+    return payload.plain_text_input is None and responses_input_contains_goal_continuation_context(payload.input)
 
 
 def _compact_trimmed_input_with_markers(
