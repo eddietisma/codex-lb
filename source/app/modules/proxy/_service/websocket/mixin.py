@@ -3796,10 +3796,8 @@ class _WebSocketMixin:
             # changing that behavior here.
             source_route_excluded = False
         normalized_payload = responses_payload.to_payload()
-        stripped_client_metadata = strip_capability_metadata(normalized_payload.get("client_metadata"))
-        if stripped_client_metadata is not normalized_payload.get("client_metadata"):
-            responses_payload = responses_payload.model_copy(update={"client_metadata": stripped_client_metadata})
-            normalized_payload = responses_payload.to_payload()
+        if "client_metadata" in normalized_payload:
+            normalized_payload["client_metadata"] = strip_capability_metadata(normalized_payload["client_metadata"])
         body_uses_responses_lite = _payload_uses_responses_lite(normalized_payload)
         trusted_incremental_responses_lite = bool(
             not body_uses_responses_lite
@@ -3986,12 +3984,13 @@ class _WebSocketMixin:
                 selected_source = None
             if selected_source is not None and source_model_is_priced(selected_source[0], selected_source[1]):
                 request_model_priced = True
+        upstream_payload_base = responses_payload.to_payload()
         reserve_kwargs: dict[str, Any] = {
             "request_model": responses_payload.model,
-            "request_service_tier": _facade()._normalize_service_tier_value(
-                dict(responses_payload.to_payload()).get("service_tier")
+            "request_service_tier": _facade()._normalize_service_tier_value(upstream_payload_base.get("service_tier")),
+            "request_usage_budget": estimate_api_key_request_usage(
+                responses_payload, upstream_payload=upstream_payload_base
             ),
-            "request_usage_budget": estimate_api_key_request_usage(responses_payload),
         }
         if request_model_priced is not None:
             reserve_kwargs["request_model_priced"] = request_model_priced
@@ -4010,6 +4009,7 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
                 headers=headers,
                 session_id=session_id,
+                upstream_payload_base=upstream_payload_base,
                 preserve_inline_images=preserve_inline_images,
             )
         except ProxyResponseError:
