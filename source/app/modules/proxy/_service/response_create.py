@@ -318,11 +318,6 @@ def _response_create_text_with_size_guard(
     transport: str,
     preserve_inline_images: bool = False,
 ) -> str | None:
-    protected_agent_control_output_occurrences = (
-        _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
-        if isinstance(payload.input, list)
-        else {}
-    )
     upstream_payload = dict(payload.to_payload())
     upstream_payload.pop("stream", None)
     upstream_payload.pop("background", None)
@@ -338,7 +333,7 @@ def _response_create_text_with_size_guard(
         ),
     )
     text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
-    payload_size = len(text_data.encode("utf-8"))
+    payload_size = len(text_data)
     max_bytes = _upstream_response_create_max_bytes()
     if payload_size > max_bytes:
         if preserve_inline_images and "data:image/" in text_data:
@@ -347,6 +342,11 @@ def _response_create_text_with_size_guard(
             )
             return None
         original_payload_size = payload_size
+        protected_agent_control_output_occurrences = (
+            _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
+            if isinstance(payload.input, list)
+            else {}
+        )
         slim_payload_for_upstream = _service_global_or(
             "_slim_response_create_payload_for_upstream",
             _slim_response_create_payload_for_upstream,
@@ -359,7 +359,7 @@ def _response_create_text_with_size_guard(
         if slim_summary is not None:
             upstream_payload = slimmed_payload
             text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
-            payload_size = len(text_data.encode("utf-8"))
+            payload_size = len(text_data)
             logger.warning(
                 (
                     "Slimmed response.create request_id=%s request_log_id=%s transport=%s "
@@ -696,8 +696,7 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
     if not request_text:
         return
 
-    payload_bytes = request_text.encode("utf-8")
-    payload_size = len(payload_bytes)
+    payload_size = len(request_text) if request_text.isascii() else len(request_text.encode("utf-8"))
     # Inline-image bridge requests carry their whole-frame budget on the
     # request state (the 64 MiB complete-frame cap of
     # allow-bounded-inline-images-on-bridge): the exact frame measured here —

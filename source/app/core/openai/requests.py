@@ -1023,17 +1023,20 @@ def _strip_subscription_prompt_cache_controls(payload: MutableJsonObject) -> Non
 
 
 def _strip_subscription_prompt_cache_breakpoints(value: JsonValue | None) -> None:
-    if isinstance(value, list):
-        for item in value:
-            _strip_subscription_prompt_cache_breakpoints(item)
+    children: Iterable[JsonValue]
+    if isinstance(value, dict):
+        if "prompt_cache_breakpoint" in value:
+            value_type = value.get("type")
+            if isinstance(value_type, str) and value_type in _EXPLICIT_PROMPT_CACHE_CONTENT_TYPES:
+                value.pop("prompt_cache_breakpoint", None)
+        children = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
         return
-    if not isinstance(value, dict):
-        return
-    value_type = value.get("type")
-    if isinstance(value_type, str) and value_type in _EXPLICIT_PROMPT_CACHE_CONTENT_TYPES:
-        value.pop("prompt_cache_breakpoint", None)
-    for child in value.values():
-        _strip_subscription_prompt_cache_breakpoints(child)
+    for child in children:
+        if isinstance(child, _JSON_CONTAINER_TYPES):
+            _strip_subscription_prompt_cache_breakpoints(child)
 
 
 def strip_replayed_tool_call_namespaces_from_payload(payload: MutableJsonObject) -> None:

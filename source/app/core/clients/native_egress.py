@@ -516,7 +516,7 @@ class NativeEgressWebSocket:
         )
 
     async def send_text(self, text: str) -> None:
-        payload_bytes = len(text.encode("utf-8"))
+        payload_bytes = len(text) if text.isascii() else len(text.encode("utf-8"))
         await self._send(
             "websocket_send_text",
             timeout_seconds=_websocket_send_timeout_seconds(payload_bytes),

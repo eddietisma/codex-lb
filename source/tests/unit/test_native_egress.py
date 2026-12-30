@@ -1022,7 +1022,8 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_native_websocket_routes_frames_and_send_acknowledgements(tmp_path: Path) -> None:
+@pytest.mark.parametrize("text", ["turn", "blå\U0001f9ed"])
+async def test_native_websocket_routes_frames_and_send_acknowledgements(tmp_path: Path, text: str) -> None:
     helper = tmp_path / "native-helper"
     _write_helper(helper, _websocket_helper_source())
     client = SubprocessNativeEgressClient(helper)
@@ -1038,8 +1039,8 @@ async def test_native_websocket_routes_frames_and_send_acknowledgements(tmp_path
     assert websocket.status == 101
     assert websocket.response_header("Sec-WebSocket-Protocol") == "openai"
     text_receive = asyncio.create_task(websocket.receive())
-    await websocket.send_text("turn")
-    assert await text_receive == NativeWebSocketMessage(kind="text", text="echo:turn")
+    await websocket.send_text(text)
+    assert await text_receive == NativeWebSocketMessage(kind="text", text=f"echo:{text}")
 
     binary_receive = asyncio.create_task(websocket.receive())
     await websocket.send_bytes(b"\x00\xff")

@@ -1566,11 +1566,6 @@ class _HTTPBridgeRequestSubmitMixin:
                 payload = payload.model_copy(update={"input": deduped_input_items})
                 # The caller's dump and budget describe the input before deduplication.
                 upstream_payload_base = None
-        protected_agent_control_output_occurrences = (
-            _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
-            if isinstance(payload.input, list)
-            else {}
-        )
         if upstream_payload_base is None:
             upstream_payload_base = payload.to_payload()
             upstream_payload_usage_budget = None
@@ -1685,7 +1680,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 payload.previous_response_id,
             )
         text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
-        payload_size = len(text_data.encode("utf-8"))
+        payload_size = len(text_data)
         # Inline-image bridge requests carry the whole-frame budget on the
         # request state (the 64 MiB complete-frame cap of the default-on
         # inline-image contract), and historical slimming MUST NOT run for
@@ -1696,6 +1691,11 @@ class _HTTPBridgeRequestSubmitMixin:
         if response_create_max_bytes is None:
             max_bytes = _upstream_response_create_max_bytes()
             if payload_size > max_bytes and not (preserve_inline_images and "data:image/" in text_data):
+                protected_agent_control_output_occurrences = (
+                    _historical_agent_control_output_occurrences(cast(list[JsonValue], payload_input))
+                    if isinstance(payload_input, list)
+                    else {}
+                )
                 slimmed_payload, slim_summary = _slim_response_create_payload_for_upstream(
                     upstream_payload,
                     max_bytes=max_bytes,
@@ -1714,7 +1714,7 @@ class _HTTPBridgeRequestSubmitMixin:
                         request_state.request_log_id,
                         transport,
                         payload_size,
-                        len(text_data.encode("utf-8")),
+                        len(text_data),
                         slim_summary["historical_tool_outputs_slimmed"],
                         slim_summary["historical_images_slimmed"],
                     )

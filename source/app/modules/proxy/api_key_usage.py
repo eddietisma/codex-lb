@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import TypeAlias
 
 from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
@@ -116,13 +117,19 @@ def _has_opaque_upstream_context(payload: JsonObject) -> bool:
 
 
 def _contains_opaque_input_reference(value: JsonValue) -> bool:
+    children: Iterable[JsonValue]
     if is_json_mapping(value):
         item_type = value.get("type")
         if isinstance(item_type, str) and item_type in _OPAQUE_INPUT_ITEM_TYPES:
             return True
         if "file_id" in value:
             return True
-        return any(_contains_opaque_input_reference(child) for child in value.values())
-    if is_json_list(value):
-        return any(_contains_opaque_input_reference(item) for item in value)
+        children = value.values()
+    elif is_json_list(value):
+        children = value
+    else:
+        return False
+    for child in children:
+        if _contains_opaque_input_reference(child):
+            return True
     return False
