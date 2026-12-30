@@ -79,6 +79,7 @@ from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import AccountStatus, DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import (
     ApiKeyData,
+    ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
 from app.modules.proxy._load_balancer.tunables import RoutingTunables
@@ -1546,6 +1547,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_log_id: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         upstream_payload_base: JsonObject | None = None,
+        upstream_payload_usage_budget: ApiKeyRequestUsageBudget | None = None,
         response_create_max_bytes: int | None = None,
         preserve_inline_images: bool = False,
     ) -> tuple[_WebSocketRequestState, str]:
@@ -1562,8 +1564,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 deduped_replayed_input_count = len(replayed_input_items)
                 deduped_replayed_input_fingerprint = _fingerprint_input_items(replayed_input_items)
                 payload = payload.model_copy(update={"input": deduped_input_items})
-                # The caller's dump describes the un-deduped input; it must not
-                # become the forwarded frame or the budget base.
+                # The caller's dump and budget describe the input before deduplication.
                 upstream_payload_base = None
         protected_agent_control_output_occurrences = (
             _historical_agent_control_output_occurrences(cast(list[JsonValue], payload.input))
@@ -1572,6 +1573,11 @@ class _HTTPBridgeRequestSubmitMixin:
         )
         if upstream_payload_base is None:
             upstream_payload_base = payload.to_payload()
+            upstream_payload_usage_budget = None
+        if upstream_payload_usage_budget is None:
+            upstream_payload_usage_budget = estimate_api_key_request_usage(
+                payload, upstream_payload=upstream_payload_base
+            )
         # Shallow copy: every mutation below rebinds top-level keys only, so
         # ``upstream_payload_base`` stays the pristine dump for the budget.
         upstream_payload = dict(upstream_payload_base)
@@ -1645,7 +1651,7 @@ class _HTTPBridgeRequestSubmitMixin:
             transport=transport,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             api_key=api_key,
-            request_usage_budget=estimate_api_key_request_usage(payload, upstream_payload=upstream_payload_base),
+            request_usage_budget=upstream_payload_usage_budget,
             previous_response_id=payload.previous_response_id,
             session_id=_normalize_session_id(session_id),
             hard_continuity_anchor=(

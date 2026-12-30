@@ -3795,27 +3795,29 @@ class _WebSocketMixin:
             # parse failure keeps the source guards active instead of
             # changing that behavior here.
             source_route_excluded = False
-        normalized_payload = responses_payload.to_payload()
-        if "client_metadata" in normalized_payload:
-            normalized_payload["client_metadata"] = strip_capability_metadata(normalized_payload["client_metadata"])
-        body_uses_responses_lite = _payload_uses_responses_lite(normalized_payload)
+        # Metadata and the additional_tools marker are all this step reads.
+        metadata_payload = responses_payload.model_dump(mode="json", include={"client_metadata"}, exclude_none=True)
+        metadata_payload["input"] = responses_payload.input
+        if "client_metadata" in metadata_payload:
+            metadata_payload["client_metadata"] = strip_capability_metadata(metadata_payload["client_metadata"])
+        body_uses_responses_lite = _payload_uses_responses_lite(metadata_payload)
         trusted_incremental_responses_lite = bool(
             not body_uses_responses_lite
             and continuity_state is not None
             and continuity_state.responses_lite_model == responses_payload.model
             and continuity_state.responses_lite_response_id is not None
             and responses_payload.previous_response_id == continuity_state.responses_lite_response_id
-            and _payload_has_responses_lite_websocket_marker(normalized_payload)
+            and _payload_has_responses_lite_websocket_marker(metadata_payload)
         )
         client_metadata = _facade()._response_create_client_metadata(
-            normalized_payload,
+            metadata_payload,
             headers=headers,
             preserve_existing_responses_lite=trusted_incremental_responses_lite,
         )
         next_responses_lite_model = (
             responses_payload.model if body_uses_responses_lite or trusted_incremental_responses_lite else None
         )
-        if client_metadata is not None or "client_metadata" in normalized_payload:
+        if client_metadata is not None or "client_metadata" in metadata_payload:
             responses_payload = responses_payload.model_copy(update={"client_metadata": client_metadata})
         preserve_inline_images = codex_session_affinity and _is_native_codex_request(headers)
         previous_response_trimmed_input_count: int | None = None
@@ -3985,12 +3987,11 @@ class _WebSocketMixin:
             if selected_source is not None and source_model_is_priced(selected_source[0], selected_source[1]):
                 request_model_priced = True
         upstream_payload_base = responses_payload.to_payload()
+        request_usage_budget = estimate_api_key_request_usage(responses_payload, upstream_payload=upstream_payload_base)
         reserve_kwargs: dict[str, Any] = {
             "request_model": responses_payload.model,
             "request_service_tier": _facade()._normalize_service_tier_value(upstream_payload_base.get("service_tier")),
-            "request_usage_budget": estimate_api_key_request_usage(
-                responses_payload, upstream_payload=upstream_payload_base
-            ),
+            "request_usage_budget": request_usage_budget,
         }
         if request_model_priced is not None:
             reserve_kwargs["request_model_priced"] = request_model_priced
@@ -4010,6 +4011,7 @@ class _WebSocketMixin:
                 headers=headers,
                 session_id=session_id,
                 upstream_payload_base=upstream_payload_base,
+                upstream_payload_usage_budget=request_usage_budget,
                 preserve_inline_images=preserve_inline_images,
             )
         except ProxyResponseError:
